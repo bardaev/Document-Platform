@@ -1,0 +1,43 @@
+# Shared routing snippet (DEPLOYMENT.md §4). Imported by Caddyfile (dev/LAN)
+# and Caddyfile.public.example (public+ACME). HSTS is added ONLY by the public
+# site block — never here (D-031/Q-001).
+(platform) {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
+	# Internal endpoints are never exposed publicly (SECURITY.md §2): 404 outside.
+	@internal path /healthz /readyz /metrics /internal/*
+	handle @internal {
+		respond 404
+	}
+
+	# REST/WS/SSE — prefix preserved (no strip).
+	handle /api/* {
+		reverse_proxy api:8000 {
+			flush_interval -1
+		}
+	}
+
+	# D-004: tus route arrives at stage 4. It MUST be `handle`, NOT `handle_path`:
+	# the /files/tus prefix is preserved and matches tusd -base-path /files/tus/.
+	# handle /files/tus/* {
+	# 	reverse_proxy tusd:8080
+	# }
+
+	# SPA static with fallback; immutable cache for hashed assets.
+	handle {
+		root * /srv/www
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /index.html
+		file_server
+	}
+}

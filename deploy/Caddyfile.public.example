@@ -1,0 +1,15 @@
+# Document Platform Caddy — PUBLIC target mode template (D-031/Q-001).
+# Activated at stage 22 when the real domain is decided:
+#   1. set DP_PUBLIC_DOMAIN and DP_ACME_EMAIL in the environment;
+#   2. mount this file as /etc/caddy/Caddyfile instead of the dev Caddyfile.
+# HSTS is enabled ONLY in this public site block.
+{
+	email {$DP_ACME_EMAIL}
+}
+
+import /etc/caddy/routes.caddy
+
+{$DP_PUBLIC_DOMAIN} {
+	import platform
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+}

@@ -1,0 +1,23 @@
+# Document Platform Caddy — dev/LAN mode (default, stage 1).
+# No public domain required: HTTP :80 (catch-all) and HTTPS with internal CA
+# for localhost / 127.0.0.1. NO HSTS here (D-031): HSTS belongs only to the
+# public+ACME site (Caddyfile.public.example, enabled at stage 22 when the
+# domain is known). LAN/VPN with trusted certificates is configured at stage 22.
+{
+	admin off
+	auto_https disable_redirects
+	# Dev convenience: clients connecting by IP literal send no SNI; fall back
+	# to the localhost internal certificate so https://127.0.0.1/ works.
+	default_sni localhost
+}
+
+import /etc/caddy/routes.caddy
+
+:80 {
+	import platform
+}
+
+localhost:443, 127.0.0.1:443 {
+	tls internal
+	import platform
+}

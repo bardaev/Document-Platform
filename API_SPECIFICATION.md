@@ -205,7 +205,7 @@ Hooks tusd → внутренние эндпоинты API (не публичн�
 }
 ```
 
-Правила: конвертация в HTTP-запросе не выполняется; admission может отклонить (503/429 + Retry-After); `unsupported_conversion` (422) содержит `details.available_targets` из capabilities. Статусы и переходы — TASK_QUEUE.md.
+Правила: конвертация в HTTP-запросе не выполняется; при нехватке ресурсов задача остаётся `queued` (dispatch gating, Adaptive Resource Management D-042), 503/429 только для disk-critical / clamav-down / maintenance / quota; `unsupported_conversion` (422) содержит `details.available_targets` из capabilities. Статусы и переходы — TASK_QUEUE.md.
 
 ### 4.7 Converters / Plugins
 
@@ -244,7 +244,7 @@ Hooks tusd → внутренние эндпоинты API (не публичн�
 | Метод | Путь | Описание |
 |-------|------|----------|
 | GET | `/system/overview` | Здоровье сервисов, версии, uptime, глубины очередей, статус бэкапа/обновлений |
-| GET | `/system/resources` | Текущий snapshot: CPU/RAM/disk/PSI, лимиты и effective concurrency по семействам, admission-состояние |
+| GET | `/system/resources` | Текущий snapshot: обнаруженные ресурсы хоста / доступные платформе / динамический бюджет / фактическое потребление / защитные потолки; CPU/RAM/disk/PSI; режим; effective concurrency по семействам; admission-состояние и причина ограничения запуска; degraded_observability/neighbor_isolation flags |
 | GET | `/system/resources/history` | `from, to, bucket=raw\|hourly` |
 | GET | `/system/health` | Публичный минимальный `{status:"ok"\|"degraded"}` (через Caddy) |
 | GET | `/settings` | (admin) Несекретные настройки |

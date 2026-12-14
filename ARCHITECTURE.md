@@ -71,7 +71,7 @@ graph TD
 Правила:
 
 - Порты PostgreSQL, Redis, tusd, Worker, ONLYOFFICE **не публикуются** на хост; только внутренняя docker-сеть. Публичны исключительно 80/443 Caddy (SECURITY.md §9).
-- Каждый Worker-семейство — отдельный контейнер со своими Docker-лимитами (RESOURCE_MANAGEMENT.md). Образ Worker общий, различаются очереди/лимиты/переменные.
+- Каждый Worker-семейство — отдельный контейнер с защитными потолками (Docker limits = ceilings, не фиксированные бюджеты); фактическая параллельность и потребление регулируются динамически внутри потолка платформы (Adaptive Resource Management, D-042, RESOURCE_MANAGEMENT.md). Образ Worker общий, различаются очереди/потолки/переменные.
 - Event Relay работает внутри `api` как asyncio-задача; для будущего multi-instance — leader election через PostgreSQL advisory lock (D-002).
 - Конвертеры запускаются Worker как **дочерние subprocess в sandbox** (отдельный процесс, rlimits, опционально дочерняя cgroup, без сети, fs-jail в `work/<job_id>`), а не внутри процесса Python (D-012).
 
@@ -150,23 +150,23 @@ graph TD
 
 ### 4.11 Resource Manager
 
-- **Ответственность:** сбор метрик ресурсов (CPU, RAM, disk, PSI, cgroups, очереди), хранение samples, применение лимитов (Docker + per-task rlimits/cgroups), обнаружение перегрузок, публикация resource-событий.
-- **Интерфейсы:** `sample()`, `current_state()`, `limits_for(family)`, `enforce_task_limits(subprocess)`, `alerts()`.
-- **Зависимости:** /proc, cgroups v2 FS, Docker (лимиты задаются compose), PostgreSQL (resource_samples, settings), Event Manager.
+- **Ответственность:** Adaptive Resource Management (D-042). Подсистемы: **Resource Discovery** (ресурсы окружения/хоста, cgroups, контроллеры, swap — не считать весь хост доступным внутри контейнера), **Resource Monitor** (PSI/cgroups/системные метрики, потребление Worker/задач, fallback при недоступности), **Resource Budget Manager** (динамический безопасный бюджет с учётом соседей/резерва/инфраструктуры/прогнозов/режима/admin ceilings). Хранение samples/истории бюджета/статистики, применение защитных лимитов (потолки + per-task rlimits/cgroups), обнаружение перегрузок, публикация resource/budget-событий.
+- **Интерфейсы:** `discover()`, `sample()`, `current_state()`, `compute_budget()`, `limits_for(family)`, `enforce_task_limits(subprocess)`, `alerts()`.
+- **Зависимости:** /proc, cgroups v2 FS (собственные cgroup платформы), PostgreSQL (resource_samples, resource_budget_history, resource_usage_stats, settings), Event Manager. Не изменяет cgroups/systemd/Docker сторонних сервисов; Worker без Docker socket.
 
 ### 4.12 Admission Controller
 
-- **Ответственность:** решение «принять/отклонить» для загрузок и задач: disk free, memory pressure, queue depth, per-user квоты, file size caps, лимиты семейства.
-- **Интерфейсы:** `check_upload(user, size) -> Decision`, `check_job(plan) -> Decision` (allow / reject(code, retry_after)).
-- **Зависимости:** Resource Manager, Storage Manager (capacity), Job Manager (depths), settings.
-- **Правило:** отказ — 429/503 с `Retry-After` и машиночитаемым кодом; проверка повторяется Worker перед стартом (двойной контроль).
+- **Ответственность:** решение о приёме загрузок и о запуске задач в рамках динамического бюджета (D-042): доступность ресурсов, текущая нагрузка/PSI соседей, оценка потребления задачи, ограничения семейства и per-job protective caps, дисковое пространство, количество процессов, возможность безопасного выполнения. При нехватке ресурсов задача остаётся в очереди (dispatch gating), а не отклоняется; 503/429 только для disk-critical/clamav-down/maintenance/quota.
+- **Интерфейсы:** `check_upload(user, size) -> Decision`, `check_job(plan) -> Decision`, `check_dispatch(job, budget) -> Decision` (allow / wait(reason) / reject(code, retry_after)).
+- **Зависимости:** Resource Manager (Discovery/Monitor/Budget), Storage Manager (capacity), Job Manager (depths), settings.
+- **Правило:** отказ/ожидание — машиночитаемый код и причина; проверка повторяется Worker перед стартом (двойной контроль); защитные ограничения не нарушаются.
 
-### 4.13 Resource Scheduler
+### 4.13 Resource Scheduler (Dynamic)
 
-- **Ответственность:** диспетчеризация задач из Outbox с учётом приоритетов и справедливости, динамическая параллельность семейств по PSI/памяти/диску, пауза/возобновление dispatch при перегрузке.
-- **Интерфейсы:** `dispatch_loop`, `effective_concurrency(family)`, `adjust()`.
-- **Зависимости:** Event Manager (outbox `job.dispatch`), Resource Manager, Job Manager, Redis/Celery (постановка).
-- **Инвариант:** Scheduler не меняет статусы задач сам — только Job Manager через транзакции.
+- **Ответственность:** Dynamic Resource Scheduler (D-042): выбор момента запуска и подходящего Worker, динамическое регулирование числа одновременно запускаемых задач в пределах безопасного бюджета, учёт требований OCR/Office/PDF/Image/Text и истории фактического потребления, anti-starvation низкоприоритетных задач, снижение при перегрузке/давлении соседей и восстановление после нормализации (гистерезис), ручная пауза dispatch. Основной механизм адаптации — регулирование запуска новых задач; работающие конвертации не приостанавливаются при обычном росте нагрузки.
+- **Интерфейсы:** `dispatch_loop`, `effective_concurrency(family)`, `adjust(budget, pressure)`, `pause_dispatch()/resume()`.
+- **Зависимости:** Event Manager (outbox `job.dispatch`), Resource Manager (Discovery/Monitor/Budget), Job Manager, Redis/Celery (постановка).
+- **Инвариант:** Scheduler не меняет статусы задач сам — только Job Manager через транзакции; защитные per-job/per-worker/platform лимиты не нарушаются ни в одном режиме.
 
 ### 4.14 Recovery Manager
 

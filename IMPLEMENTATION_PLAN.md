@@ -90,7 +90,7 @@ graph LR
 ## Этап 6 — Job Manager и Celery
 
 - **Цель:** жизненный цикл задач в фоне с надёжностью.
-- **Задачи:** Job Manager (create/get/list/cancel/retry, state machine, атомарные переходы); leases + heartbeat + job_attempts; Celery app, очереди по семействам, worker-контейнеры со статическими Docker-лимитами; минимальный dispatch-relay outbox `job.dispatch` (полная Event System — этап 7); retries/backoff/классы ошибок; cooperative cancel; базовый admission (disk/size/static concurrency); test-echo конвертер (фикстура для проверки конвейера, не production-плагин); workdir lifecycle.
+- **Задачи:** Job Manager (create/get/list/cancel/retry, state machine, атомарные переходы); leases + heartbeat + job_attempts; Celery app, очереди по семействам, worker-контейнеры с защитными потолками (Docker limits = ceilings, не фиксированные бюджеты; полная динамика — этап 20a/D-042); минимальный dispatch-relay outbox `job.dispatch` (полная Event System — этап 7); retries/backoff/классы ошибок; cooperative cancel; базовый admission (disk/size/protective caps, стартовая оценка concurrency); test-echo конвертер (фикстура для проверки конвейера, не production-плагин); workdir lifecycle.
 - **Зависимости:** этап 5.
 - **Ожидаемые результаты:** задача проходит queued→…→succeeded/failed/cancelled/retrying; восстановление по lease.
 - **Изменяемые компоненты:** jobs/, workers/, resources/ (статические лимиты), storage workdir.
@@ -245,7 +245,7 @@ graph LR
 
 - **Цель:** полная эксплуатационная зрелость (крупный этап; допускается внутренняя декомпозиция 20a–20f без изменения нумерации).
 - **Задачи:**
-  - 20a Resources: PSI/cgroup sampling 5с, resource_samples/hourly, динамический Scheduler (effective concurrency, паузы, гистерезис), полный Admission, isolation_mode detection, settings-профили, alerts.
+  - 20a Resources (Adaptive Resource Management, D-042): Resource Discovery (ресурсы окружения, cgroups, контроллеры), Resource Monitor (PSI/cgroups/метрики, fallback), Resource Budget Manager (динамический безопасный бюджет, история), Dynamic Resource Scheduler (регулирование запуска новых задач, effective concurrency, anti-starvation, гистерезис, manual pause), три режима adaptive/performance/conservative, protective per-job/per-worker ceilings, isolation_mode detection, good-neighbor diagnostics, alerts.
   - 20b Recovery: lease/dispatch/retry sweeps, startup reconciliation, Redis rebuild, orphan cleanup, integrity_audit полный, emergency disk-режим.
   - 20c Monitoring: OTel traces/metrics/logs, /metrics Prometheus, system overview/resources API + history, структурные логи request_id/job_id, alert-доставка.
   - 20d Backup: daily dump + weekly basebackup + WAL archive + objects rsync/hardlink + manifest + verify + retention + monthly local drill + manual/pre_update + file-level restore; уровень 2 (отдельный диск/NAS) + обязательный шифрованный offsite restic (backup+check+prune) + quarterly offsite drill (D-041).
@@ -260,24 +260,24 @@ graph LR
 
 ## Этап 21 — Тестирование и безопасность
 
-- **Цель:** консолидация качества, нагрузки и безопасности; подтверждение профиля.
-- **Задачи:** полный golden-регресс всех семейств; locust-сценарии (mixed/peaks/big files/batch/stability/upload storm, окно offsite под нагрузкой) и подтверждение/корректировка ресурсного профиля (ADR); полный chaos-suite RECOVERY.md §9 (включая clamd outage fail-closed и offsite outage); security-чеклист SECURITY.md §19 + FILE_SECURITY §10 (HSTS только public, ClamAV fail-closed, offsite-шифрование/ключи); e2e full + axe + visual; pip-audit/npm audit (+trivy optional); повторный local + quarterly offsite restore drill; тесты миграций на копии production-данных; документация/CHANGELOG актуализация.
+- **Цель:** консолидация качества, нагрузки и безопасности; подтверждение адаптивного управления ресурсами (D-042).
+- **Задачи:** полный golden-регресс всех семейств; locust-сценарии (mixed/peaks/big files/batch/stability/upload storm, окно offsite под нагрузкой) и **проверка адаптивного управления ресурсами (D-042)**: динамический бюджет, защита соседей, pressure CPU/RAM/IO, восстановление после перегрузки, 15 сценариев RESOURCE_MANAGEMENT.md §18, разные RAM/CPU и ограниченный контейнер; полный chaos-suite RECOVERY.md §9 (включая clamd outage fail-closed и offsite outage); security-чеклист SECURITY.md §19 + FILE_SECURITY §10 (HSTS только public, ClamAV fail-closed, offsite-шифрование/ключи); e2e full + axe + visual; pip-audit/npm audit (+trivy optional); повторный local + quarterly offsite restore drill; тесты миграций на копии production-данных; документация/CHANGELOG актуализация.
 - **Зависимости:** этап 20.
 - **Ожидаемые результаты:** все gates зелёные; профиль подтверждён измерениями; уязвимости закрыты; offsite-копия восстановима.
 - **Изменяемые компоненты:** tests/ (load, chaos, security), settings (уточнённый профиль), документация.
 - **Обязательные тесты:** весь перечень TESTING.md §5–11; критерии подтверждения профиля RESOURCE_MANAGEMENT.md §11; ClamAV fail-closed сценарии; offsite backup/check/restore.
-- **Критерии приёмки:** 0 OOM при базовой concurrency; p95 в timeout; PSI в порогах; бюджет базового/полного режимов сходится; 0 critical уязвимостей/a11y; HSTS только public; ClamAV fail-closed работает; chaos без потери данных; local + offsite drill успешны.
+- **Критерии приёмки:** 0 OOM хоста/платформы при защитных лимитах; per-job OOM изолирован; p95 в timeout; PSI в порогах; динамический бюджет сходится с фактическим потреблением; защита соседей подтверждена (при OS-изоляции); поведение при pressure CPU/RAM/IO и восстановление после перегрузки проверены (15 сценариев RESOURCE §18); работа на разных RAM/CPU и в ограниченном контейнере; protective caps не нарушены ни в одном режиме; 0 critical уязвимостей/a11y; HSTS только public; ClamAV fail-closed работает; chaos без потери данных; local + offsite drill успешны.
 - **Условия блокировки:** критическая уязвимость; потеря данных в любом сценарии; профиль не подтверждён и не скорректирован ADR; offsite не восстановим; ClamAV fail-closed нарушен; flaky-тесты скрыты.
 
 ## Этап 22 — Production Deployment
 
 - **Цель:** production-развёртывание на Personal Server.
-- **Задачи:** production compose с digest-пиннингом; hardening (non-root, read-only, cap_drop, no-new-privileges, firewall/DOCKER-USER); **целевой TLS public + ACME** (домен определяется здесь), HSTS только public, LAN/VPN доверенные сертификаты + доверие CA; секреты сгенерированы/ротированы (включая restic/offsite); миграции на production-БД; bootstrap-admin + смена пароля; **фактические CPU/RAM хоста зафиксированы, лимиты подобраны** (Q-007); первый production backup + verify + local drill; **настройка обязательного offsite-хранилища + restic backup/check + offsite restore drill**; ClamAV required fail-closed подтверждён; smoke-чеклист DEPLOYMENT.md §9; alert-доставка проверена; операторские runbook переданы; релизный тег + CHANGELOG; план отката готов.
+- **Задачи:** production compose с digest-пиннингом; hardening (non-root, read-only, cap_drop, no-new-privileges, firewall/DOCKER-USER); **целевой TLS public + ACME** (домен определяется здесь), HSTS только public, LAN/VPN доверенные сертификаты + доверие CA; секреты сгенерированы/ротированы (включая restic/offsite); миграции на production-БД; bootstrap-admin + смена пароля; **фактические ресурсы хоста обнаружены (Resource Discovery), protective ceilings/admin limits подобраны под окружение** (Q-007/D-042); первый production backup + verify + local drill; **настройка обязательного offsite-хранилища + restic backup/check + offsite restore drill**; ClamAV required fail-closed подтверждён; smoke-чеклист DEPLOYMENT.md §9; alert-доставка проверена; операторские runbook переданы; релизный тег + CHANGELOG; план отката готов.
 - **Зависимости:** этап 21 принят.
 - **Ожидаемые результаты:** платформа работает в production; доступ LAN/VPN/интернет через Caddy (public+ACME); восстановление отрепетировано (local + offsite).
 - **Изменяемые компоненты:** deploy/ production-конфигурация, операционная документация (runbook), CHANGELOG.
 - **Обязательные тесты:** production smoke-чеклист; внешний порт-скан; TLS-проверка всех режимов + **HSTS только public** (негативный тест); canary-конвертация; **ClamAV fail-closed тест**; backup+local drill и offsite backup/check/restore drill на production-данных (scratch); rollback-репетиция.
-- **Критерии приёмки:** hardening-чеклист DEPLOYMENT.md §10 закрыт; smoke зелёный; RPO/RTO подтверждены; offsite-копия создана и восстановима; ClamAV required fail-closed; HSTS только public; фактический хост/лимиты зафиксированы; секреты ротированы; документация актуальна.
+- **Критерии приёмки:** hardening-чеклист DEPLOYMENT.md §10 закрыт; smoke зелёный; RPO/RTO подтверждены; offsite-копия создана и восстановима; ClamAV required fail-closed; HSTS только public; ресурсы хоста обнаружены, protective ceilings подобраны (D-042); секреты ротированы; документация актуальна.
 - **Условия блокировки:** открытый порт внутреннего сервиса; hardening-пункт не закрыт; local/offsite drill не выполнен; offsite не настроен; ClamAV fail-closed нарушен; HSTS вне public; latest-образы.
 
 ---
@@ -306,7 +306,7 @@ graph LR
 | 17 | ONLYOFFICE optional | 16 |
 | 18 | Web UI MD3 | 17 |
 | 19 | Batch | 18 |
-| 20 | Resources/Recovery/Monitoring/Backup/Updates/FileSecurity | 19 |
+| 20 | Adaptive Resources/Recovery/Monitoring/Backup/Updates/FileSecurity | 19 |
 | 21 | тесты/нагрузка/безопасность | 20 |
 | 22 | production | 21 |
 

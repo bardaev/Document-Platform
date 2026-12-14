@@ -407,13 +407,17 @@ CREATE TABLE resource_samples (
 CREATE INDEX ix_samples_ts ON resource_samples(ts);
 ```
 
-Периодический sample каждые 5 с (maintenance). Retention: raw 7 дней; часовые агрегаты — отдельная таблица `resource_samples_hourly` (та же структура + bucket), 90 дней. Агрегация — maintenance-задача. Партиционирование по месяцам — путь оптимизации при росте (не в v1).
+Периодический sample каждые `resources.monitor_interval_s` (default 5 с, maintenance). Payload jsonb расширен для Adaptive Resource Management (D-042): discovered/available/budget/actual/ceilings/mode/pressure/reason. Retention: raw 7 дней; часовые агрегаты — отдельная таблица `resource_samples_hourly` (та же структура + bucket), 90 дней. Агрегация — maintenance-задача. Партиционирование по месяцам — путь оптимизации при росте (не в v1).
+
+Дополнительные таблицы (D-042):
+- `resource_budget_history` (id bigserial, ts, mode, budget jsonb, reason text, confidence real) — история изменения динамического бюджета; retention 90 дней.
+- `resource_usage_stats` (family, window_start, window_end, peak_ram_bytes, p95_ram_bytes, cpu_time_ms, io_bytes, duration_p95_ms, oom_count, admission_reject_reasons jsonb) — статистика потребления по семействам для прогнозов; агрегация maintenance-задачей.
 
 ### 3.16 settings
 
 ```sql
 CREATE TABLE settings (
-    key        text PRIMARY KEY,                   -- 'resources.profile.office.concurrency', 'security.clamav.mode', 'security.verapdf.enabled', ...
+    key        text PRIMARY KEY,                   -- 'resources.mode', 'resources.per_job.office.ram_max_bytes', 'resources.ceiling.memory_bytes', 'security.clamav.mode', ...
     value      jsonb NOT NULL,
     updated_by uuid REFERENCES users(id),
     updated_at timestamptz NOT NULL DEFAULT now()
@@ -484,6 +488,8 @@ CREATE INDEX ix_backups_kind ON backups(kind, started_at DESC);
 | job_attempts | 180 дней | retention |
 | notifications | 90 дней (прочитанные 30) | retention |
 | resource_samples raw | 7 дней; hourly 90 дней | aggregate + retention |
+| resource_budget_history | 90 дней | retention (D-042) |
+| resource_usage_stats | скользящее окно агрегации (напр. 30 дней) | aggregate + retention (D-042) |
 | audit_log | бессрочно, архивация бэкапами | — |
 | backups | 7 daily / 4 weekly / 6 monthly | Backup Manager retention |
 | WAL archive | до последнего полного бэкапа + запас | Backup Manager |
@@ -494,7 +500,7 @@ CREATE INDEX ix_backups_kind ON backups(kind, started_at DESC);
 
 1. Миграции `upgrade head`.
 2. CLI `bootstrap-admin`: создаёт первого admin (имя/пароль из env или интерактивно; пароль — Argon2id), идемпотентно.
-3. Defaults settings: ресурсный профиль 64 GB (RESOURCE_MANAGEMENT.md §3/§13), retention, security-политики (clamav.mode=required, verapdf.enabled=true), offsite-репозиторий, quality-пороги.
+3. Defaults settings: Adaptive Resource Management (resources.mode=adaptive, protective per-job caps, ceilings=null/auto, reserves/thresholds — RESOURCE_MANAGEMENT.md §13), retention, security-политики (clamav.mode=required, verapdf.enabled=true), offsite-репозиторий, quality-пороги.
 4. Регистрация встроенных плагинов из `plugins/` (версии запиннены; активация — явная, этап 10+).
 5. Проверка каталогов хранилища и прав (этап 1/3).
 

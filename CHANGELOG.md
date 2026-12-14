@@ -13,6 +13,26 @@
 - Этап 1: репозиторий и инфраструктура (каркас monorepo, образы, compose, CI) — после подтверждения этапа 0.
 - Этапы 2–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.0.2] - 2026-12-14
+
+### Changed — ЭТАП 0: ревизия Adaptive Resource Management (D-042)
+- **Архитектура управления ресурсами заменена на динамическую адаптивную модель** (D-042): отказ от фиксированного распределения RAM/CPU/concurrency как обязательной основы; авто-обнаружение ресурсов окружения (Resource Discovery), постоянный мониторинг (Resource Monitor), динамический безопасный бюджет (Resource Budget Manager), Dynamic Resource Scheduler (регулирование запуска новых задач — основной механизм адаптации; работающие конвертации не приостанавливаются при обычном росте нагрузки).
+- **Три режима:** adaptive (default), performance, conservative — меняют поведение планировщика, не фиксированные профили RAM.
+- **Независимость от конфигурации сервера:** 16/32/64 GB не требуют отдельных профилей; исторический профиль 64 GB/8 ядер (D-040) сохранён как тестовый ориентир (RESOURCE_MANAGEMENT.md §10), не обязательная конфигурация и не динамический бюджет.
+- **Защитные ограничения сохранены:** три уровня лимитов, cgroups v2, per-job protective maxima (RAM/CPU/timeout/NPROC/FSIZE), per-worker ceilings, platform ceiling, host/disk reserve, pids.max, OOM-изоляция; динамическая модель не позволяет задаче бесконтрольно потреблять память сервера.
+- **Защита других приложений («хороший сосед»):** cpu.weight/cpu.max, memory.high/memory.max, io.weight/io.max, pids.max, disk reserve, сетевая изоляция; явная граница гарантии — мониторинг/PSI не гарантируют приоритет соседям, гарантия только при OS-изоляции самих соседей; диагностика neighbor_isolation unverified; запрет изменять cgroups/systemd/Docker/процессы сторонних сервисов без разрешения админа.
+- **cgroups v2/Docker:** родительская cgroup платформы с потолком; Docker Compose задаёт защитные потолки, не бюджеты; Compose не распределяет динамически; динамика через собственные дочерние cgroup при делегировании + concurrency-gating (fallback); Worker без Docker socket; варианты A/B/C описаны без изменения Modular Monolith/изоляции (D-001/D-012).
+- **Настройки:** концептуальный перечень задания сопоставлен с существующими ключами (resources.mode, resources.ceiling.*, resources.reserve.memory.*, resources.pressure.*, resources.per_job.*, resources.per_worker.*, resources.dynamic_concurrency, resources.monitor_interval_s, resources.recovery_hysteresis_s, resources.manual_pause); устарели resources.profile/фиксированные concurrency/optional_pressure; default не предполагают 64 GB.
+- **Статистика/прогноз:** история пиков/p95 RAM, CPU time, disk I/O, длительности, причины Admission, история concurrency/бюджета, OOM; прогноз уточняет оценки, но не отменяет защитные ограничения; при недостатке статистики — консервативная оценка.
+- **UI System Resources (FRONTEND §3.9):** обнаруженные/доступные/бюджет/фактические/потолки, нагрузка хоста, pressure, режим, история бюджета, причина ограничения запуска, ручная пауза/восстановление, degraded_observability и neighbor_isolation warnings; Settings → System (FRONTEND §3.7) — режим/ceilings/reserves/thresholds/per_job/per_worker/manual_pause.
+- **План:** этап 20a — реализация адаптивного управления; этап 21 — проверка динамического распределения под нагрузкой, защита соседей, pressure CPU/RAM/IO, восстановление после перегрузки (15 сценариев RESOURCE §18); этап 22 — фактический хост обнаруживается, protective ceilings подбираются. Последовательность этапов не изменена.
+- **ADR:** добавлен **D-042**; статус **D-040** уточнён (исторический расчётный ориентир, связь с D-042), история не удалена; ссылки D-011/D-014/D-017/D-028/D-039 согласованы; тела ранее принятых ADR сохранены. Итого 42 ADR.
+- **Риски:** добавлены R-21 (соседи не изолированы), R-22 (недоступность метрик), R-23 (runtime-resize cgroup недоступен); итого 23 риска.
+- Согласованно обновлены: RESOURCE_MANAGEMENT.md (v2.0), DECISIONS.md, PROJECT.md, ARCHITECTURE.md, DEPLOYMENT.md, IMPLEMENTATION_PLAN.md, TESTING.md, FRONTEND.md, AGENTS.md, DATABASE.md, TASK_QUEUE.md, CONVERSION_ENGINE.md, PLUGIN_SDK.md, API_SPECIFICATION.md, RECOVERY.md, CHANGELOG.md.
+
+### Notes
+- Программная реализация не создавалась; Docker Compose реализация не создавалась; этап 1 не начат. Стек, 12 принципов, API-контракты, Modular Monolith, изоляция задач, per-job защитные ограничения сохранены. Новых обязательных runtime-зависимостей не введено.
+
 ## [0.0.1] - 2026-12-14
 
 ### Changed — ЭТАП 0: уточнения по результатам проверки пользователя

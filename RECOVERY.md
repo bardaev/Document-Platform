@@ -27,6 +27,7 @@
 | Потеря metadata/ (превью) | 404 превью, sweep | только UI-производные | регенерация фоновыми задачами | авто |
 | ClamAV недоступен/ошибка (required) | clamd health fail, scan error | новые загрузки 503; файлы quarantined; конвертация запрещена (fail-closed) | retry scan; rescan после восстановления clamd; alert critical | авто-детект + авто-retry |
 | Offsite-бэкап недоступен/ошибка | restic check/backup fail, lag > 36 ч | временное отсутствие удалённой копии; локальные наборы целы | alert critical; retry с backoff; quarterly offsite drill | авто-детект + retry |
+| Перезапуск Resource Manager / Budget Manager | restart, persisted samples/settings | временная потеря динамики бюджета | консервативный старт из settings/samples, затем адаптация; dispatch gating и protective caps сохранены | авто |
 
 ## 2. Lease sweep и worker_lost
 
@@ -108,6 +109,8 @@ Redis не хранит истину. Последствия и действия
 8. Обрыв WS → SSE fallback → polling; догон событий без потерь.
 9. Остановка clamd (required) → новые загрузки 503, файлы quarantined, конвертация запрещена (fail-closed); после старта clamd → авто-rescan → ready → конвертация разрешена.
 10. Недоступность offsite-репозитория → alert critical, локальные наборы продолжают создаваться; после восстановления — restic backup+check догоняет.
+
+Дополнительные adaptive-сценарии (RESOURCE_MANAGEMENT.md §18): сторонняя ресурсоёмкая нагрузка → снижение запуска; исчезновение нагрузки → восстановление; CPU/memory/io pressure → реакции; перезапуск Resource Manager/Budget Manager → безопасный старт; недоступность PSI/метрик → консервативный fallback; работа в ограниченном контейнере; неизменность ограничений сторонних сервисов.
 
 Критерий: ни один сценарий не приводит к потере пользовательских данных или невосстановимому состоянию; все алерты срабатывают.
 

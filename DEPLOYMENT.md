@@ -11,7 +11,7 @@
 | ОС | Linux x86_64, ядро ≥ 5.13 | Debian 12 / Ubuntu 24.04 LTS |
 | cgroups | **v2 unified** (`systemd.unified_cgroup_hierarchy=1`) | v2 + delegation для per-task изоляции |
 | CPU | 4 ядра | 8 ядер / 16 потоков (предварительно; фактические — при развёртывании, Q-007) |
-| RAM | 16 GB (урезанный профиль) | 64 GB (предварительный расчётный профиль, RESOURCE_MANAGEMENT.md §3) |
+| RAM | любая (адаптивная модель, D-042) | авто-обнаружение окружения; 64 GB — лишь исторический тестовый ориентир (RESOURCE_MANAGEMENT.md §10), не обязательная конфигурация |
 | Disk (хранилище) | 100 GB SSD | отдельный том SSD/NVMe под `/srv/document-platform`, ext4/XFS |
 | Disk (бэкапы) | отдельный том/раздел | ≥ 2× объём objects; **отдельный физический диск/NAS для уровня 2 + удалённое хранилище для уровня 3 (обязательно, D-041)** |
 | Docker | Engine ≥ 24, Compose v2 | актуальные стабильные, пиннинг |
@@ -87,22 +87,22 @@ services:
 
   worker-office:
     image: document-platform/worker:${VERSION}@sha256:<digest>   # включает LibreOffice + veraPDF(JRE) + restic(maintenance)
-    command: celery -A workers.celery_app worker -Q office -c 2 --prefetch-multiplier=1 -n office@%h
+    command: celery -A workers.celery_app worker -Q office --prefetch-multiplier=1 -n office@%h   # concurrency регулируется динамически (D-042)
     env_file: [secrets/app.env]
     volumes:
       - /srv/document-platform/objects:/srv/document-platform/objects:ro
       - /srv/document-platform/work:/srv/document-platform/work
       - /srv/document-platform/metadata:/srv/document-platform/metadata
-    deploy: {resources: {limits: {memory: 9.5G, cpus: "4.0", pids: 512}}}   # 2×4G + overhead incl. veraPDF
+    deploy: {resources: {limits: {memory: 9.5G, cpus: "4.0", pids: 512}}}   # пример защитного потолка (ориентир D-040), не фиксированный бюджет; реальный ceiling — admin/окружение (D-042)
     cgroup: private
     read_only: true
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     networks: [internal]
 
-  # worker-pdf (5G/4, -c 2), worker-ocr (7.5G/4, -c 1), worker-image (4.5G/4, -c 2),
-  # worker-text (2.5G/2, -c 2), worker-maintenance (1.5G/1, -c 2, включает restic) — аналогично.
-  # Лимиты контейнеров и учёт veraPDF/restic — RESOURCE_MANAGEMENT.md §3/§3.1.
+  # worker-pdf (5G/4), worker-ocr (7.5G/4), worker-image (4.5G/4), worker-text (2.5G/2),
+  # worker-maintenance (1.5G/1, включает restic) — пример защитных потолков (ориентиры D-040), не фиксированные бюджеты.
+  # Concurrency регулируется динамически (D-042); реальные ceilings — admin/окружение; учёт veraPDF/restic — RESOURCE_MANAGEMENT.md §3/§6.
 
   scheduler:
     image: document-platform/worker:${VERSION}@sha256:<digest>
@@ -277,7 +277,7 @@ Restart policy: `unless-stopped`; healthcheck-зависимости через 
 - [ ] WS подключается по ticket; событие приходит; SSE fallback работает.
 - [ ] Manual backup → verified; local restore drill (scratch); **offsite-набор создан, `restic check` ok**.
 - [ ] Логи пишутся, ротируются, без секретов.
-- [ ] Resource limits видны в System Resources; isolation_mode зафиксирован; бюджет двух режимов сходится.
+- [ ] Adaptive Resource Management виден в System Resources (обнаруженные/доступные/бюджет/фактические/потолки, режим, причина ограничения запуска); isolation_mode зафиксирован; динамический бюджет сходится с фактическим потреблением.
 
 ## 10. Production hardening (этап 22)
 
@@ -288,6 +288,6 @@ Restart policy: `unless-stopped`; healthcheck-зависимости через 
 - **ClamAV required fail-closed** подтверждён тестом; off запрещён в production-профиле.
 - Мониторинг алертов доставляется (notification + optional webhook/email вне v1-ядра).
 - **Offsite-бэкап обязателен**: удалённое хранилище настроено, шифрование restic активно, ключ в офлайн-копии; local + offsite restore drill выполнены; RPO/RTO подтверждены.
-- Фактические CPU/RAM хоста зафиксированы; лимиты подобраны и подтверждены нагрузкой (этап 21).
+- Ресурсы хоста/окружения обнаружены (Resource Discovery); protective ceilings/admin limits подобраны под окружение; адаптивное поведение подтверждено нагрузкой (этап 21, D-042).
 - Документация оператора: runbook RECOVERY.md §10, BACKUP_RESTORE.md §6, UPDATE_MANAGEMENT.md.
 - Секреты ротированы после первого развёртывания; bootstrap-пароль сменён.

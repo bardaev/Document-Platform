@@ -380,7 +380,7 @@ frontend/src/
 - **Внешний вид:** тема (light/dark/system карточки), плотность (comfortable/compact), язык (ru, v1).
 - **Конвертация:** профиль по умолчанию (один из 4 профилей QA), приоритет по умолчанию, поведение после успеха (уведомление/скачивание).
 - **Уведомления:** switches по типам (job_done, job_failed, batch_done, quarantine, resource_alert, backup_failed, update_available, plugin_error).
-- **Система (admin):** ресурсный профиль (preset/custom формы с валидацией), лимиты семейств, retention (корзина/события/бэкапы), расписание бэкапов + offsite-репозиторий, ClamAV mode (required/on; off только dev, запрещён в production), veraPDF toggle, suspicious policy, sanitize toggle; каждое изменение — confirm + аудит-подсказка.
+- **Система (admin):** режим ресурсов (adaptive/performance/conservative), platform ceiling, host memory reserve, cpu/memory usage ceilings, disk free reserve, pressure thresholds (cpu/memory/io), per-job protective caps, per-worker ceilings, dynamic concurrency toggle, monitor interval, recovery hysteresis, manual pause dispatch; retention (корзина/события/бэкапы), расписание бэкапов + offsite-репозиторий, ClamAV mode (required/on; off только dev, запрещён в production), veraPDF toggle, suspicious policy, sanitize toggle; каждое изменение — confirm + аудит-подсказка.
 - **Безопасность (admin):** CORS allowlist, rate limits, TLS-режим (read-only инфо), блокировки пользователей (unlock), обновления (check/apply → Update flow).
 - **Данные:** /auth/me, /auth/sessions, /auth/api-keys, /settings, /notifications/preferences, /users; мутации PATCH с аудитом.
 - **Состояния:** несохранённые изменения — blocker; ошибки валидации inline; admin-секции скрыты для user.
@@ -402,16 +402,19 @@ frontend/src/
 
 ### 3.9 System Resources (`/system/resources`)
 
-- **Назначение:** живые ресурсы и управление лимитами.
-- **Макет:** верх — live-графики (CPU, RAM, Disk, PSI) SVG на токенах, окно 5 мин (WS samples ≤1/2 с); ниже — таблицы и история.
+- **Назначение:** адаптивное управление ресурсами (D-042): прозрачность обнаруженных/доступных/бюджетных/фактических значений и ручное управление.
+- **Макет:** верх — live-графики (CPU, RAM, Disk I/O, PSI) SVG на токенах, окно 5 мин (WS samples ≤1/2 с); ниже — таблицы, история бюджета, режим и пауза.
 - **Блоки:**
-  1. Карточки-индикаторы: RAM used/total + резерв ОС, disk free + пороги, swap, PSI cpu/mem/io (some/full) с цветовой индикацией порогов.
-  2. Семейства: таблица (очередь, base concurrency, effective, running, RAM/задачу, CPU, timeouts, max input, isolation mode); admin — edit-диалог лимитов (валидация, confirm, аудит).
-  3. Admission: текущее состояние (allow/paused/emergency), причины, последние отказы.
-  4. История: range-selector (1ч/24ч/7д/90д) + bucket raw/hourly; графики трендов.
-  5. Алерты: активные resource_alerts с порогами и временем.
-- **Данные:** GET /system/resources, /system/resources/history; WS system.resource_sample/resource_alert; PATCH /settings (admin).
-- **Состояния:** потеря realtime — polling + индикатор; emergency — critical-баннер; empty history — пояснение retention.
+  1. Обнаруженные ресурсы хоста vs ресурсы, доступные контейнеру/платформе vs динамический бюджет Document Platform vs фактическое потребление — **четыре различаемых уровня** (карточки/таблица; не смешивать).
+  2. Защитные верхние пределы (platform ceiling, per-worker, per-job) и административные limits; режим (adaptive/performance/conservative) — селектор (admin) с описанием.
+  3. Нагрузка хоста: CPU/RAM/Disk I/O pressure (some/full), свободное место, swap, процессы; нагрузка соседей и headroom.
+  4. Семейства: таблица (очередь, стартовая оценка concurrency, effective concurrency, running, per-job protective max, прогнозируемое/фактическое потребление, isolation mode); admin — edit-диалог protective caps/ceilings (валидация, confirm, аудит).
+  5. Admission/Scheduler: текущее состояние (allow/paused/emergency/manual_pause), **причина ограничения запуска новых задач**, последние отказы/ожидания.
+  6. История: range-selector (1ч/24ч/7д/90д) + bucket raw/hourly; **история изменения динамического бюджета** и effective concurrency; графики трендов.
+  7. Алерты: активные resource_alerts/critical события с порогами и временем; `degraded_observability` и `neighbor_isolation: unverified` предупреждения (честность метрик и границы защиты соседей).
+  8. Управление: **ручная пауза выдачи новых задач** (manual_pause_dispatch) и восстановление автоматического режима (admin, confirm).
+- **Данные:** GET /system/resources, /system/resources/history (budget/concurrency/usage); WS system.resource_sample/system.budget_changed/resource_alert; PATCH /settings (admin: mode/ceilings/reserves/thresholds/per_job/per_worker/manual_pause).
+- **Состояния:** потеря realtime — polling + индикатор; emergency — critical-баннер; недоступные метрики — degraded_observability (без ложной точности); empty history — пояснение retention.
 
 ## 4. Тестирование frontend
 

@@ -7,7 +7,7 @@
 ## 1. Топология
 
 - **Celery 5**, broker — Redis (отдельная логическая БД, `maxmemory-policy noeviction`), result backend **не используется** для истины: статусы и результаты — в PostgreSQL.
-- Очереди (семейства): `office`, `pdf`, `ocr`, `image`, `text`, `maintenance`. Каждое семейство — отдельный Worker-контейнер со своими лимитами (RESOURCE_MANAGEMENT.md §8).
+- Очереди (семейства): `office`, `pdf`, `ocr`, `image`, `text`, `maintenance`. Каждое семейство — отдельный Worker-контейнер с защитными потолками; фактическая параллельность динамическая (Adaptive Resource Management, RESOURCE_MANAGEMENT.md §3/§6/§8).
 - `scheduler` (Celery Beat) — расписания: lease sweep (30 с), resource sample (5 с), retry dispatch (10 с), retention/GC/backup/aggregates (по cron). Beat-задачи — тонкие триггеры maintenance-задач в очереди `maintenance`.
 - Конфигурация Celery (иллюстративно, этап 6):
 
@@ -153,7 +153,7 @@ stateDiagram-v2
 ## 11. Наблюдаемость очередей
 
 - Метрики: queue depth (PG `jobs` по статусам — истина; Celery inspect — дополнение), running per family, dispatch latency (created→started), execution duration, retry rate, failure rate by error class, lease expirations.
-- Глубины очередей и effective concurrency — на странице System Resources; alert при depth > порога и росте latency (RESOURCE_MANAGEMENT.md §10).
+- Глубины очередей, effective concurrency, динамический бюджет и причина ограничения запуска — на странице System Resources; alert при depth > порога и росте latency (RESOURCE_MANAGEMENT.md §12).
 - Логи Worker: job_id, attempt, lease_token, stage, durations; OTel span `job.execute` с дочерними `plugin.convert`, `qa.verify`.
 
 ## 12. Запреты (чеклист)

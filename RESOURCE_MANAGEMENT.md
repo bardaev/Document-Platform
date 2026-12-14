@@ -1,219 +1,325 @@
-# RESOURCE_MANAGEMENT.md — Управление ресурсами
+# RESOURCE_MANAGEMENT.md — Adaptive Resource Management
 
-Версия: 1.1 (ЭТАП 0, уточнения 2026-12-14). Принцип Resource-aware. Все стартовые параметры — **предварительные** (64 GB / 8 ядер — расчётный профиль, Q-007/D-040), подлежат подтверждению/корректировке нагрузочным тестированием (этап 21) и подбору под фактический хост при развёртывании; это не гарантированные/окончательные значения.
+Версия: 2.0 (ЭТАП 0, ревизия Adaptive Resource Management, 2026-12-14, D-042). Принцип Resource-aware.
 
-Целевая конфигурация включает ClamAV (required fail-closed, Q-006) и veraPDF (валидатор PDF/A, Q-004); их потребление учтено в базовом бюджете (§3.1).
+**Модель:** динамическое адаптивное управление ресурсами. Document Platform не резервирует фиксированную долю RAM/CPU и не использует фиксированное число одновременных задач как обязательное. Платформа обнаруживает доступные ресурсы и фактическую нагрузку, рассчитывает безопасный динамический бюджет, использует свободную ёмкость когда сервер не занят, снижает интенсивность запуска новых задач при росте общей нагрузки и восстанавливает параллельность после нормализации. Приоритет — стабильность всей системы над скоростью конвертации.
+
+**Независимость от конфигурации сервера:** 16/32/64 GB и любые другие конфигурации не требуют отдельных архитектурных профилей. Поведение определяется обнаружением ресурсов, динамическим бюджетом и режимом, а не пресетом RAM.
+
+**Динамическое ≠ без ограничений.** Свободная ёмкость используется в пределах безопасного бюджета, задаваемого конфигурацией окружения, политикой защиты и системными ограничениями. Сохраняются жёсткие защитные ограничения для отдельных задач, Worker и всей платформы; OOM, критическое заполнение диска и неконтролируемое создание процессов не допускаются.
+
+Исторический расчётный пример 64 GB / 8 ядер (D-040) сохранён в §10 как **тестовый ориентир, не обязательная конфигурация и не динамический бюджет**.
 
 ---
 
-## 1. Трёхуровневая модель лимитов
+## 1. Трёхуровневая модель лимитов и уровни значений
+
+Три уровня защитных ограничений сохранены (D-012/D-042):
 
 ```
-Уровень 1: Хост / глобальные ограничения (резерв ОС и инфраструктуры, disk, PSI)
-Уровень 2: Worker-контейнер семейства (Docker limits → cgroups v2 контейнера)
-Уровень 3: Отдельная задача / sandbox плагина (rlimits + дочерняя cgroup при делегировании)
+Уровень 1: Хост / окружение — системные защитные ограничения и резервы (OS, parent cgroup, disk, PSI)
+Уровень 2: Document Platform / Worker — защитный потолок платформы (ceiling) + потолки Worker; внутри — динамический бюджет
+Уровень 3: Отдельная задача / sandbox плагина — защитные максимумы (per-job) + rlimits + дочерняя cgroup при делегировании
 ```
 
-Компоненты: **Resource Manager** (сбор/метрики/лимиты), **Admission Controller** (приём), **Resource Scheduler** (диспетчеризация и динамическая параллельность). Обнаружение перегрузок — по PSI/cgroups/disk/очередям.
+Различаемые уровни значений (не смешивать):
 
-## 2. Глобальные ограничения (хост)
+| Понятие | Смысл | Кто задаёт |
+|---------|-------|------------|
+| Системные защитные ограничения | жёсткие границы безопасности (OOM/disk/pids/timeout/per-job max) | архитектура + ОС, не отключаются режимом |
+| Административные верхние пределы (ceiling) | максимум потребления платформы/Worker, который админ разрешает | admin settings |
+| Динамический бюджет | безопасная ёмкость, доступная платформе **сейчас** с учётом нагрузки соседей | Resource Budget Manager (§16) |
+| Оценка потребления задачи | прогноз RAM/CPU/IO/disk для запуска (история p95/peak, консервативный fallback) | Resource Monitor + статистика (§9/§15) |
+| Фактическое потребление | измеряемое потребление Worker/задач/инфраструктуры | Resource Monitor (§15) |
+| Текущая параллельность (effective concurrency) | сколько задач реально запускается сейчас | Dynamic Scheduler (§8) |
 
-| Ресурс | Ограничение по умолчанию | Действие при нарушении |
-|--------|--------------------------|------------------------|
-| RAM | резерв ОС + page cache ≥ 8 GB (64 GB хост); суммарные лимиты контейнеров ≤ RAM − резерв | mem PSI full > порога → пауза dispatch тяжёлых семейств |
-| CPU | суммарная quota контейнеров может превышать ядра (осознанная oversubscription); балансировка через PSI | cpu some avg10 > 70% (60 с) → снижение effective concurrency |
-| Disk (том хранилища) | свободно ≥ max(20 GiB, 10%) для приёма; < 5% — emergency | block uploads/jobs; emergency: пауза dispatch + alert |
-| Disk (том backups) | отдельная квота/том; retention не даёт переполнить; offsite — отдельное хранилище (D-041) | retention cleanup; alert |
-| Network | публичен только Caddy 80/443; sandbox без сети (исключения: ONLYOFFICE internal, restic offsite-хост); лимит одновременных отдач на пользователя (4) | 429 на превышение |
-| Processes | pids.max контейнера 512; на задачу 128 | fork-bomb → kill задачи, permanent alert |
-| Swap | допускается небольшой swap (4–8 GB) как буфер, не как рабочая память | swap usage > 50% → предупреждение, снижение concurrency |
+### 1.1 Три режима управления
 
-## 3. Лимиты Worker-пулов (уровень 2)
+Режимы меняют **поведение планировщика** (агрессивность, запасы, пороги), а не переключают фиксированные профили RAM.
 
-Предварительный профиль для **64 GB RAM / 8 ядер** (требование зафиксировано; D-011 добавляет text-пул; параметры per-task не менялись уточнениями):
+| Режим | Поведение | Запас/пороги | Защитные лимиты |
+|-------|-----------|--------------|-----------------|
+| **adaptive (default)** | авто-обнаружение, динамический бюджет, использование свободных ресурсов, снижение при росте нагрузки соседей, авто-восстановление | сбалансированный резерв и headroom, стандартные PSI-пороги | все сохранены |
+| **performance** | агрессивное использование доступной ёмкости, повышенная динамическая параллельность | меньший headroom, более поздняя реакция на давление | все сохранены; намеренный OOM запрещён; обход security запрещён |
+| **conservative** | минимальное влияние на соседей, низкая агрессивность запуска | больший резерв/headroom, раннее снижение параллельности | все сохранены |
 
-| Семейство | Concurrency (задач) | RAM на задачу | RAM контейнера | CPU на задачу | CPU контейнера | Timeout soft/hard (с) | Max вход |
-|-----------|--------------------:|--------------:|---------------:|--------------:|---------------:|----------------------:|---------:|
-| office | 2 | 4 GB | 9.5 GB | 2 ядра | 4 | 300 / 600 | 512 MiB |
-| pdf | 2 | 2 GB | 5 GB | 2 ядра | 4 | 120 / 300 | 2 GiB |
-| ocr | 1 | 6 GB | 7.5 GB | 4 ядра | 4 | 1800 / 3600 | 1 GiB |
-| image | 2 | 2 GB | 4.5 GB | 2 ядра | 4 | 60 / 120 | 256 MiB |
-| text (Pandoc, D-011; предварительно) | 2 | 1 GB | 2.5 GB | 1 ядро | 2 | 120 / 240 | 64 MiB |
-| maintenance | 2 | 512 MB | 1.5 GB | 0.5 | 1 | 3600 / 3900 | — |
+Переключение режима — admin settings + аудит + событие; применяется Scheduler/Budget Manager без перезапуска. Adaptive устанавливается по умолчанию.
 
-RAM контейнера = concurrency × RAM задачи + overhead. Overhead включает Python-процесс Worker, runner, буферы и **пиковое потребление veraPDF** (JRE CLI, `-Xmx512m`, RLIMIT_AS 768 MB) для office/pdf/ocr, где выполняется PDF/A-валидация; для maintenance — restic offsite-задачу (`GOMEMLIMIT=768MiB`). Разбивка overhead: office 1.5 GB (1.0 worker + 0.5 veraPDF), pdf 1.0 (0.5 + 0.5), ocr 1.5 (1.0 + 0.5), image 0.5, text 0.5, maintenance 0.5 (restic). Сумма: задачи 25 GB + overhead 5.5 GB = **30.5 GB** worker-контейнеров. veraPDF/restic **не выделяются отдельной строкой хоста** — они учтены внутри контейнеров (без двойного учёта).
+## 2. Глобальные ограничения хоста/окружения (уровень 1)
 
-Concurrency контейнера Celery равна базовой; **фактическую параллельность регулирует Scheduler** (Celery pool runtime не масштабируется вниз надёжно — поэтому гейт на dispatch, §8).
+| Ресурс | Защитное ограничение | Реакция |
+|--------|----------------------|---------|
+| RAM | системный резерв `host_memory_reserve` (pct + floor, адаптивно от обнаруженной памяти); бюджет ≤ доступная память окружения − резерв − headroom соседей | mem PSI full > порога → пауза запуска тяжёлых задач; OOM-защита |
+| CPU | потолок платформы `cpu_usage_ceiling`/cpu.max; cpu.weight для уступки соседям | cpu PSI some > порога → снижение интенсивности запуска |
+| Disk (том хранилища) | `disk_free_reserve`: свободно ≥ max(floor, pct) для приёма; критический недостаток → block | block uploads/dispatch; emergency pause; безопасная очистка временных файлов |
+| Disk I/O | io.weight/io.max где доступно; io PSI | снижение дисковой активности при давлении |
+| Processes | pids.max платформы/Worker/задачи; контроль дочерних процессов | fork-bomb → kill задачи, permanent alert |
+| Network | изоляция Worker сохранена; сетевые исключения контролируются; возможность ограничения активности | нарушение → kill + alert |
+| Swap | буфер, не рабочая память; swap usage/активность monitored | высокая активность → предупреждение, снижение запуска |
 
-### 3.1 Бюджет RAM: базовый (целевой) и полный режимы (64 GB)
+Платформа **не изменяет** ограничения сторонних приложений/контейнеров/systemd/системные настройки без отдельного разрешения администратора (§17).
 
-Инфраструктура и резервы:
+## 3. Семейства Worker: защитные максимумы и оценки (уровень 2)
 
-| Компонент | Лимит RAM | Режим |
-|-----------|----------:|-------|
-| PostgreSQL (shared_buffers 1 GB + work/пулы) | 4 GB | базовый |
-| Redis (broker+cache, maxmemory 768 MB + overhead) | 1 GB | базовый |
-| API (uvicorn workers=2, пул БД, relay, WS) | 2 GB | базовый |
-| tusd | 512 MB | базовый |
-| Caddy | 256 MB | базовый |
-| scheduler (beat) | 256 MB | базовый |
-| **ClamAV (целевой, required fail-closed, D-017)** | **2 GB** | **базовый** |
-| veraPDF (JRE CLI) | учтён в overhead worker-контейнеров (§3) | базовый |
-| restic (offsite) | учтён в maintenance-контейнере (§3) | базовый |
-| ONLYOFFICE (optional, выключен до подтверждения лицензии) | 4 GB | полный |
-| otel-collector (optional) | 512 MB | полный |
-| **ОС + page cache (резерв, не отдаётся контейнерам)** | **≥ 8 GB** | оба |
+Очереди/семейства сохранены: `office`, `pdf`, `ocr`, `image`, `text`, `maintenance`. Каждое семейство — отдельный Worker-контейнер с **защитным потолком** (не фиксированный бюджет). Число одновременных задач — **динамическое** (§8), не обязательная константа.
 
-Сводный бюджет (без двойного учёта):
+Защитные per-job максимумы (основаны на типе операции и безопасности; admin `per_job_limits` может ужесточить/ослабить в допустимых диапазонах) и справочные стартовые оценки parallelism:
 
-| Режим | Worker-контейнеры | Инфраструктура | ClamAV | Резерв ОС | Итого зарезервировано | Запас до 64 GB |
-|-------|------------------:|---------------:|-------:|----------:|----------------------:|---------------:|
-| **Базовый (целевой)** | 30.5 GB | 8 GB | 2 GB | 8 GB | **48.5 GB** | **15.5 GB** |
-| **Полный (все optional)** | 30.5 GB | 8 GB | 2 GB | 8 GB | **53 GB** (+ONLYOFFICE 4 +otel 0.5) | **11 GB** |
+| Семейство | per-job RAM max (защитный) | per-job CPU max | Timeout soft/hard (с) | Max вход (защитный) | Стартовая оценка concurrency (ориентир, не константа) |
+|-----------|---------------------------:|----------------:|--------------------:|--------------------:|------------------------------------------------------:|
+| office | 4 GB | 2 ядра | 300 / 600 | 512 MiB | 2 |
+| pdf | 2 GB | 2 ядра | 120 / 300 | 2 GiB | 2 |
+| ocr | 6 GB | 4 ядра | 1800 / 3600 | 1 GiB | 1 |
+| image | 2 GB | 2 ядра | 60 / 120 | 256 MiB | 2 |
+| text | 1 GB | 1 ядро | 120 / 240 | 64 MiB | 2 |
+| maintenance | 512 MB | 0.5 | 3600 / 3900 | — | 2 |
 
-Запас — page cache и всплески. Инфраструктура 8 GB = 4+1+2+0.5+0.25+0.25. ClamAV и veraPDF входят в базовый целевой режим (Q-006/Q-004); поэтому снижение concurrency при их включении НЕ требуется. Настройка `resources.optional_pressure` (уменьшение effective concurrency office/ocr на 1) применяется только при включении **ONLYOFFICE/otel-collector** (полный режим).
+- Защитные максимумы — жёсткие границы безопасности задачи (RLIMIT_AS/cgroup memory.max, cpu.max, NPROC, FSIZE, timeout). Динамическая модель **не позволяет** одной задаче бесконтрольно потреблять память сервера.
+- Стартовые оценки concurrency — лишь начальный ориентир Scheduler; фактическая параллельность = min(бюджетная цель, per-worker потолок, admin cap) и регулируется динамически.
+- Потолки Worker-контейнеров (memory.max/cpu.max/pids.max) задаются как защитные ceilings (§6), а не постоянное потребление. Overhead контейнера включает Worker-процесс, runner, буферы и пиковые вспомогательные процессы (veraPDF JRE `-Xmx512m` для office/pdf/ocr; restic `GOMEMLIMIT` для maintenance).
+- Прогноз потребления запускаемых задач берётся из истории (§9: peak/p95 по семействам); при недостатке статистики — консервативная оценка (не ниже защитного минимума инструмента).
 
-CPU-ориентир: 8 ядер / 16 потоков (предварительно). Сумма quota (19) > ядер — oversubscription осознанна: все семейства редко активны одновременно; contention разруливается PSI-регулированием. На хостах с меньшим CPU quota масштабируются (§10). Фактические характеристики хоста определяются при развёртывании (Q-007).
+### 3.1 Динамический бюджет платформы (расчёт)
 
-## 4. Лимиты отдельных задач (уровень 3)
+Бюджет рассчитывает Resource Budget Manager (§16) periodically и при значимых изменениях нагрузки. Упрощённая формула (память):
+
+```
+effective_mem   = min(environment_memory_max, host_MemAvailable)      # окружение, не весь хост
+reserve         = max(host_memory_reserve.floor, host_memory_reserve.pct × effective_mem)
+infra_measured  = фактическое потребление инфраструктурных процессов платформы (api/pg/redis/tusd/caddy/clamav/scheduler)
+active_measured = фактическое потребление активных Worker/задач
+neighbor_headroom = f(PSI memory/CPU, режим, нагрузка сторонних приложений)   # запас под соседей
+admin_ceiling   = min(platform_resource_ceiling.memory, memory_usage_ceiling × effective_mem)
+
+budget_mem = clamp(effective_mem − reserve − infra_measured − active_measured − neighbor_headroom,
+                   0, admin_ceiling)
+```
+
+- Бюджет — ёмкость для **запуска новых** задач (сумма их прогнозов), а не резервирование памяти. Свободная RAM не считается гарантированно доступной для немедленного использования: учитываются резерв, headroom соседей, прогноз роста сторонней нагрузки, гистерезис.
+- Аналогично рассчитываются CPU-бюджет (quota/weight + давление), I/O-бюджет (weight/max + io PSI), pids-бюджет.
+- Бюджет пересчитывается при изменении нагрузки/режима/состава активных задач; история изменений сохраняется (§12) и публикуется событием `system.budget_changed`.
+- Если метрики недоступны/недостоверны → консервативный бюджет + флаг `degraded_observability` (§15).
+
+## 4. Лимиты отдельных задач (уровень 3, защитные)
 
 | Измерение | Механизм | Значения |
 |-----------|----------|----------|
-| RAM | RLIMIT_AS + cgroup memory.max (при делегировании) | по семейству (§3); OOM-kill дочернего процесса → transient retry |
-| CPU | RLIMIT_CPU + cgroup cpu.max | quota = cores × period; soft/hard timeout |
-| Execution Time | soft timeout → SIGTERM группы; hard → SIGKILL | таблица §3 |
-| Processes | RLIMIT_NPROC=64; cgroup pids.max=128 | fork-bomb защита |
-| File Size (вход) | per-family cap (§3) + глобальный upload cap 5 GiB | validation/admission |
+| RAM | RLIMIT_AS + cgroup memory.max (при делегировании) | per-job max (§3); OOM-kill дочернего процесса → изоляция + transient retry + диагностика |
+| CPU | RLIMIT_CPU + cgroup cpu.max | per-job cores; soft/hard timeout |
+| Execution Time | soft → SIGTERM группы; hard → SIGKILL | §3 |
+| Processes | RLIMIT_NPROC=64; cgroup pids.max=128 | fork-bomb защита; контроль завершения дочерних процессов после задачи |
+| File Size (вход) | per-family max + глобальный upload cap 5 GiB | validation/admission |
 | File Size (выход) | RLIMIT_FSIZE = min(вход × 4, 10 GiB) | превышение → resource error |
-| Disk (work) | оценка вход × disk_multiplier × 1.2 при admission; квота workdir | отказ при нехватке |
-| Network | sandbox: none; ONLYOFFICE-адаптер: только внутренний хост; restic: только offsite-хост | нарушение → kill + permanent alert |
-| Concurrency | effective_concurrency(family) от Scheduler | §8 |
-| PDF/A-валидация | veraPDF CLI `-Xmx512m`, RLIMIT_AS 768 MB | учтено в overhead контейнера (§3) |
+| Disk (work) | прогноз вход × disk_multiplier × 1.2 ≤ свободно; резерв под временные файлы | отказ/ожидание при нехватке |
+| Network | sandbox none; исключения ONLYOFFICE internal / restic offsite-хост | нарушение → kill + permanent alert |
+| Concurrency | effective_concurrency(family) от Dynamic Scheduler | §8 |
+| PDF/A-валидация | veraPDF CLI `-Xmx512m`, RLIMIT_AS 768 MB | учтено в overhead Worker (§3/§6) |
+
+Защитные per-job ограничения **не отменяются** динамической моделью и режимами.
 
 ## 5. Linux cgroups v2
 
-- Хост: cgroups v2 (unified hierarchy) — требование развёртывания (DEPLOYMENT.md §2). Docker создаёт cgroup контейнера: `memory.max`, `cpu.max`, `pids.max` из compose-лимитов.
-- **Делегирование для per-task cgroup**: контейнеру Worker передаётся делегированный subtree (`cgroupns=private`, монтирование `/sys/fs/cgroup` rw внутри namespace, `cgroup.subtree_control` +memory +cpu +pids). Resource Manager создаёт дочернюю cgroup на задачу: `task.slice/job-<id>` с memory.max/cpu.max/pids.max из resource_class.
-- Если делегирование недоступно (старое ядро/окружение) — **fallback**: контейнерные лимиты + rlimits + concurrency-гейт; точность per-task изоляции снижается (задача может вытеснить соседа по пулу до лимита контейнера). Режим фиксируется в `system/resources` (`isolation_mode: cgroup_delegated | rlimits_fallback`) и логируется при старте (D-012).
-- Чтение метрик: `memory.current`, `memory.peak`, `memory.events` (oom/oom_kill), `cpu.stat`, `pids.current`, `/proc/pressure/{cpu,memory,io}` (PSI хоста и cgroup).
+- Хост: cgroups v2 unified — требование развёртывания. Обнаружение доступности и контроллеров — Resource Discovery (§14).
+- **Иерархия платформы:** родительская cgroup платформы (например `document-platform.slice`) с защитным потолком (memory.max/cpu.max/io.max/pids.max = admin ceiling, ограниченный окружением). Worker-контейнеры и задачи — дочерние cgroup внутри неё.
+- **Делегирование:** Worker-контейнеру передаётся делегированный subtree (`cgroupns=private`, `/sys/fs/cgroup` rw внутри namespace, `cgroup.subtree_control` +memory +cpu +io +pids). Resource Manager создаёт дочернюю cgroup задачи `task.slice/job-<id>` с per-job max; при наличии делегирования может динамически менять **собственные** дочерние cgroup (memory.high/max, cpu.max/weight, io.weight/max, pids.max) в пределах потолка.
+- **memory.high** — мягкое ограничение (throttling/reclaim) для Worker/платформы где применимо; **memory.max** — жёсткая граница (OOM-kill внутри cgroup, не всего хоста).
+- **cpu.weight** — уступка CPU соседям (платформа имеет пониженный weight по умолчанию); **cpu.max** — quota-потолок.
+- **io.weight / io.max** — где доступно; снижение дисковой активности при io PSI.
+- **pids.max** — защита от fork bomb на уровне платформы/Worker/задачи.
+- Метрики: memory.current/peak/events (oom/oom_kill), cpu.stat, io.stat, pids.current, `/proc/pressure/{cpu,memory,io}` (PSI хоста и cgroup).
+- **Fallback при недоступности механизмов:** если делегирование/контроллер недоступны — контейнерные потолки + rlimits + регулирование запуска (concurrency-gating); режим `isolation_mode: cgroup_delegated | rlimits_fallback` детектируется и отображается. Динамическое изменение cgroup не предполагается доступным везде; адаптация через concurrency работает всегда.
 - Ядро ≥ 5.13 рекомендовано (PSI в cgroups, зрелый delegation).
 
-## 6. Docker resource limits (иллюстративно; создаётся на этапе 1/22)
+## 6. Docker Compose: потолки, не бюджеты; динамическая реализуемость
+
+- Docker Compose задаёт **защитные потолки** контейнеров (memory/cpus/pids) и родительскую границу платформы. Они **не трактуются** как обязательное постоянное потребление или фиксированный бюджет Worker.
+- **Docker Compose сам по себе не распределяет ресурсы динамически** между Worker. Динамика обеспечивается: (а) регулированием запуска новых задач (Scheduler, основной механизм), (б) записью в **собственные** дочерние cgroup платформы при делегировании (memory.high/max, cpu.weight/max, io.weight/max) в пределах потолка.
+- **Worker не имеет доступа к Docker socket.** Resource Manager (api/maintenance) управляет только cgroup, принадлежащими платформе; не изменяет Docker-конфигурацию других контейнеров.
+- Техническая реализуемость динамического изменения лимитов: для дочерних cgroup, созданных платформой внутри делегированного subtree — да (запись в memory.max/cpu.max/io.max/pids.max). Для лимитов самого контейнера, заданных Docker, — изменение требует обновления контейнера (не runtime); поэтому runtime-адаптация опирается на дочерние cgroup + concurrency, а не на переконфигурацию Docker.
+- **Варианты архитектуры, если раздельные Worker-контейнеры мешают динамическому распределению** (описаны, не внедрены без ADR):
+  - **A (предпочтительный, сохраняет изоляцию):** раздельные контейнеры под общей родительской cgroup платформы с делегированием; per-worker memory.high/max и per-task cgroup регулируются Resource Manager. Изоляция семейств сохранена.
+  - **B:** единый Worker-контейнер с per-task дочерними cgroup — упрощает общий бюджет, но ослабляет изоляцию семейств; требует отдельного ADR + согласования (не принимается молча).
+  - **C (fallback всегда):** статические потолки + адаптация только через concurrency-gating; без runtime-resize cgroup. Работает в любом окружении.
+- Modular Monolith и изоляция Worker не меняются без отдельного ADR и согласования пользователя (D-001/D-012/D-042).
+
+Иллюстративные потолки (не бюджеты; пример для ориентира, реальные ceilings — admin/окружение):
 
 ```yaml
 # фрагмент deploy/compose.yml — иллюстрация, не рабочий файл
 services:
   worker-office:
     image: document-platform/worker:${VERSION}
-    command: celery -A workers.celery_app worker -Q office -c 2 --prefetch-multiplier=1
+    command: celery -A workers.celery_app worker -Q office --prefetch-multiplier=1   # -c регулируется динамически
     deploy:
       resources:
-        limits: {memory: 9.5G, cpus: "4.0", pids: 512}
-        reservations: {memory: 2G}
-    cgroup: private            # при поддержке делегирования
-    read_only: true            # rootfs; rw только work/objects-через-storage
+        limits: {memory: <ceiling>, cpus: "<ceiling>", pids: 512}   # защитный потолок, не фиксированный бюджет
+    cgroup: private
+    read_only: true
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
-    networks: [internal]       # без публикующихся портов
+    networks: [internal]
+    # без Docker socket; родительская cgroup платформы задаёт общий потолок
 ```
-
-Аналогично pdf (5G/4, -c 2), ocr (7.5G/4, -c 1), image (4.5G/4, -c 2), text (2.5G/2, -c 2), maintenance (1.5G/1, -c 2, включает restic). postgres/redis/api/tusd/clamav — свои лимиты по §3.1. Все сервисы во внутренней сети; порты наружу — только caddy 80/443.
 
 ## 7. Admission Control
 
-Проверки **при приёме** (API) и повторно **перед стартом** (Worker):
+Проверки **при приёме** (API) и **перед запуском** (Scheduler/Worker):
 
-Upload (`check_upload`):
-1. Аутентификация и квота пользователя (`quota.user_bytes`).
-2. declared_size ≤ глобальный cap и per-family cap (по заявленному типу; окончательно — после сканирования).
-3. Disk free ≥ max(20 GiB, 10%) + declared_size × 1.5 (staging + promote запас).
-4. Активные загрузки пользователя < 4; суммарные staging-байты < лимита.
-5. **ClamAV required**: при недоступности clamd новые загрузки отклоняются (503 `admission_rejected`, fail-closed, D-017).
-→ отказ: 429 `quota_exceeded` / 503 `admission_rejected` + `Retry-After` (оценка по drain rate).
+Upload (`check_upload`): аутентификация/квота; declared_size ≤ cap; disk free ≥ `disk_free_reserve` + запас; активные загрузки < cap; **ClamAV required: недоступность clamd → 503 (fail-closed)**. Отказ → 429/503 + Retry-After.
 
-Job (`check_job`):
-1. Вход ready (прошёл обязательные проверки, включая ClamAV в required-режиме), размер ≤ per-family cap.
-2. Оценка work-диска: размер × disk_multiplier × 1.2 ≤ свободно.
-3. family: running < effective_concurrency ИЛИ queue_depth < cap (500) — иначе 503/429.
-4. Память: семейство не на паузе (mem PSI), swap не перегружен.
-5. Приоритет не обходит admission (высокий приоритет ждёт в очереди, а не нарушает лимиты).
+Job (`check_job` при создании): валидация входа/пары/профиля; protective per-job caps; оценка потребления. **При нехватке ресурсов задача НЕ отклоняется, а остаётся в очереди (`queued`)** — запуск gating-ится Scheduler. 503 только для disk-critical / clamav-down / maintenance-mode.
 
-Решения логируются (sample `admission`), отказы — событие `system.resource_alert` при повторяемости.
+Dispatch (`check_dispatch` перед стартом): доступность ресурсов в динамическом бюджете; текущая нагрузка/PSI соседей; прогноз потребления задачи; ограничения семейства и per-job; disk; pids; возможность безопасного выполнения. Если ресурсов недостаточно — задача остаётся queued, запуск не производится с нарушением защитных ограничений. Повторная проверка в Worker перед стартом (двойной контроль).
 
-## 8. Resource Scheduler и динамическая параллельность
+Решения логируются; причины отказа/ожидания доступны в API/UI (§12, FRONTEND System Resources).
 
-Цикл (10 с):
+## 8. Dynamic Resource Scheduler
 
-1. Прочитать PSI (avg10/avg60), cgroup memory.current/max по пулам, disk free, queue depths (PG), running per family.
-2. Вычислить `effective_concurrency(family)`:
-   - старт = базовая (§3);
-   - cpu some avg10 > 70% в течение 60 с → −1 самому нагруженному семейству (min 1);
-   - mem full avg10 > 10% → пауза dispatch ocr/office (самые ёмкие);
-   - io full avg10 > 20% → −1 pdf/image (рендер/запись);
-   - disk < 10% → пауза приёма новых задач всех семейств;
-   - полный режим (ONLYOFFICE/otel включены) → optional_pressure −1 office/ocr;
-   - восстановление: показатель ниже порога 5 мин (гистерезис) → +1 шаг до базовой.
-3. Диспетчеризация: из `queued` (и наступивших `retrying`) выбрать по `priority DESC, created_at`, чередуя пользователей; поставить Celery-задачу, отметить dispatch.
-4. Изменения effective_concurrency персистятся (`settings`/`resource_state`) и публикуются событием `system.resource_alert`/`system.settings_changed`; страница System Resources показывает базу, effective, причину.
+Цикл (`resource_monitor_interval`, default 5 с; решение о запуске — чаще):
 
-Scheduler не меняет статусы задач (только Job Manager). Гейт на dispatch + повторный admission в Worker = двойная защита от перегрузки.
+1. Прочитать Discovery/Monitor/Budget (§14–16): доступные ресурсы, нагрузка хоста и соседей, PSI, динамический бюджет, фактическое потребление, история.
+2. Вычислить `effective_concurrency(family)` = min(бюджетная цель семейства, per-worker protective cap, admin `per_worker_limits.concurrency_cap`, стартовая оценка как верхний ориентир). Цель растёт при свободной ёмкости и падает при давлении.
+3. Выбрать момент запуска и подходящий Worker: из `queued`/наступивших `retrying` по `priority DESC, created_at` + **aging против голодания** низкоприоритетных задач; чередование пользователей/семейств.
+4. **Основной механизм адаптации — регулирование запуска новых задач.** Уже работающая задача не всегда может безопасно уменьшить RAM; поэтому Scheduler не приостанавливает и не завершает работающие конвертации при обычном росте нагрузки (только protective limits/OOM/timeout/cancel).
+5. Учёт разных требований OCR/Office/PDF/Image/Text (прогнозы и protective caps per family).
+6. Увеличение параллельности после нормализации нагрузки (гистерезис `recovery_hysteresis`); уменьшение при признаках перегрузки (PSI/бюджет/соседи).
+7. Режимы (§1.1) меняют агрессивность/headroom/пороги, не фиксированные профили.
+8. `manual_pause_dispatch` — ручная пауза выдачи новых задач; восстановление автоматического режима — явной командой.
+9. Изменения effective concurrency/бюджета персистятся и публикуются (`system.resource_alert`, `system.budget_changed`); UI показывает причину ограничения запуска.
 
-## 9. Обнаружение перегрузок
+Scheduler не меняет статусы задач (только Job Manager). Гейт на dispatch + повторный admission в Worker = двойная защита.
 
-| Сигнал | Порог (default) | Реакция |
-|--------|-----------------|---------|
-| PSI cpu some avg10 | > 70%, 60 с | concurrency −1, alert warning |
-| PSI memory full avg10 | > 10% | пауза ocr/office, alert error |
-| cgroup memory.events oom_kill | > 0 | transient retry задачи, alert; при повторе — снижение concurrency семейства |
-| Disk free | < 10% / < 5% | block uploads+dispatch / emergency pause + alert critical |
-| Queue depth | > 500 на семейство | 429 на новые задачи, alert |
-| Dispatch latency (created→started) | p95 > 120 с | alert warning (очередь не дренируется) |
-| Lease expirations | > 3 за 5 мин | alert critical (Worker нестабилен), Recovery sweep |
-| Swap usage | > 50% | предупреждение, concurrency −1 |
-| **ClamAV недоступен (required)** | health fail | **fail-closed: загрузки 503, файлы quarantined, конвертация запрещена; alert critical; rescan после восстановления** (D-017) |
-| ONLYOFFICE недоступен | health fail | fallback на LibreOffice (CONVERSION_ENGINE), alert warning |
-| Offsite-бэкап lag/fail | > 36 ч / ошибка | alert critical (локальные наборы продолжают создаваться), retry (D-041) |
+## 9. Обнаружение перегрузок и статистика
 
-Alerts → Notification Manager (admin) + WS system-канал + OTel метрики. Все пороги — settings (admin API).
+Сигналы и реакции (пороги — settings, режим-зависимы):
 
-## 10. Масштабирование профиля под другой сервер
+| Сигнал | Реакция |
+|--------|---------|
+| PSI cpu some/full > порога | снижение интенсивности запуска; performance — позже, conservative — раньше |
+| PSI memory full > порога | пауза запуска тяжёлых задач (ocr/office); защита от OOM |
+| PSI io some/full > порога | снижение дисковой активности, io.weight |
+| cgroup memory.events oom_kill > 0 | изоляция задачи, transient retry, диагностика; при повторе — снижение цели семейства |
+| Disk free < reserve / critical | block uploads/dispatch; emergency pause; безопасная очистка временных файлов |
+| Queue depth > cap | новые задачи queued; alert; anti-starvation aging |
+| Dispatch latency p95 > порога | alert (очередь не дренируется) |
+| Lease expirations > порога | alert critical, Recovery sweep |
+| Swap usage/активность > порога | предупреждение, снижение запуска |
+| Нагрузка сторонних приложений растёт | уменьшение headroom → снижение запуска (good neighbor) |
+| ClamAV недоступен (required) | fail-closed (D-017) |
+| Offsite lag/fail | alert critical, локальные наборы целы (D-041) |
+| Метрики недоступны/недостоверны | консервативный fallback + degraded_observability flag |
 
-Формула (предварительная, проверяется нагрузкой): `scale = RAM_host / 64 GB`; concurrency = max(1, floor(base × scale)); RAM задачи не уменьшается ниже минимума инструмента (office ≥ 3 GB, ocr ≥ 4 GB). ClamAV (2 GB) и резерв ОС сохраняются; при нехватке RAM на малых хостах ClamAV required может быть заменён режимом on (fail-closed processing) с явным ADR/подтверждением, но не off в production.
+Статистика и прогнозирование (сохраняя существующие метрики): история пикового потребления по семействам; среднее и p95 RAM; CPU time; disk I/O; длительность задач; причины отказа Admission; история concurrency; история динамического бюджета; количество OOM и нарушений лимитов. Накопленные данные уточняют оценки будущих задач. **Прогноз не отменяет защитные ограничения**; при недостатке статистики — консервативная оценка.
 
-Пример **16 GB** (предварительно, требует теста): office 1×3 GB (контейнер 3.5G), pdf 1×1.5 GB (2G), ocr 1×4 GB (4.5G, по умолчанию выключен настройкой), image 1×1 GB (1.5G), text 1×0.5 GB (1G), maintenance 1×0.5 GB (1G); инфраструктура ≈ 5 GB; ClamAV 2 GB; ОС резерв 2 GB. Пример **32 GB**: office 2×4, pdf 1×2, ocr 1×6, image 1×2, text 1×1 (+ ClamAV 2 GB, ОС ≥ 4 GB).
+## 10. Независимость от конфигурации сервера; исторические ориентиры
 
-Профиль переключается settings `resources.profile` (preset: `64gb`, `32gb`, `16gb`, `custom`); смена — admin API + аудит + событие; применяется Scheduler без перезапуска (контейнерные лимиты — через compose/перезапуск, документировано в UPDATE_MANAGEMENT.md). Фактический хост определяется при развёртывании (Q-007).
+Архитектура не зависит от конкретной конфигурации: Discovery определяет ресурсы окружения, Budget Manager рассчитывает бюджет, Scheduler регулирует параллельность. Отдельные профили под 16/32/64 GB **не разрабатываются**.
+
+**Исторический расчётный пример (D-040, тестовый ориентир — НЕ обязательная конфигурация и НЕ динамический бюджет):** хост 64 GB / 8 ядер; справочные per-job 4/2/6/2/1 GB и стартовые concurrency 2/2/1/2/2; пример статического бюджета: worker-контейнеры ≈ 30.5 GB (с overhead veraPDF/restic), инфраструктура ≈ 8 GB, ClamAV 2 GB, резерв ОС ≥ 8 GB ⇒ ≈ 48.5 GB зарезервировано, запас ≈ 15.5 GB; полный режим с ONLYOFFICE/otel ≈ 53 GB. Эти числа иллюстрируют расчёт на конкретном хосте и используются как ориентиры нагрузочных тестов; в adaptive-модели бюджет вычисляется динамически и не равен этим константам. Примеры 16/32 GB — аналогичные исторические ориентиры, не пресеты.
+
+ClamAV (2 GB) и резерв ОС учитываются в динамическом бюджете как инфраструктура/резерв; на малых хостах при нехватке памяти ClamAV required может быть заменён режимом on (fail-closed processing) с явным ADR/подтверждением, но не off в production.
 
 ## 11. Измерения и нагрузочная проверка (этап 21)
 
-- Метрики на задачу: peak RSS (cgroup memory.peak), CPU time, длительность p50/p95, disk I/O, размер work; отдельно peak veraPDF/restic.
-- Сценарии locust (D-025): mixed load по семействам на профиле; отдельные пики office/ocr; большие файлы (1–2 GiB pdf); batch 100; длительная стабильность 2 ч; окно offsite-бэкапа под нагрузкой.
-- Критерии подтверждения профиля: нет OOM-kill при базовой concurrency; p95 длительности в пределах soft timeout; PSI в порогах; очередь дренируется; восстановление после пика без вмешательства; бюджет базового/полного режимов сходится с фактическим потреблением.
-- Результат: уточнённые значения в settings + отчёт в CHANGELOG/DECISIONS (изменение профиля — ADR).
+- Метрики на задачу: peak RSS (memory.peak), p95 RAM, CPU time, длительность p50/p95, disk I/O, размер work; отдельно peak veraPDF/restic.
+- Проверка **динамического распределения** под различной нагрузкой (сценарии §18): простой → минимум потребления; одна задача → запуск; много задач → рост параллельности в пределах бюджета; сторонняя нагрузка → снижение запуска; исчезновение нагрузки → восстановление; CPU/memory/io pressure → реакции; disk critical → block; OOM задачи → изоляция; потолок платформы → очередь; перезапуск Resource Manager → безопасное состояние; недоступность PSI → fallback; разные RAM/CPU; работа внутри ограниченного контейнера; неизменность ограничений сторонних сервисов.
+- Критерии: 0 OOM хоста/платформы при защитных лимитах; per-job OOM изолирован; бюджет сходится с фактическим потреблением; соседние приложения не деградируют при изоляции на уровне ОС; восстановление после пика без вмешательства; защитные лимиты не нарушены ни в одном режиме.
+- Результат: уточнённые protective caps/оценки/пороги в settings + отчёт; изменение защитных максимумов — ADR. Исторический профиль 64 GB не «подтверждается как конфигурация», а используется как тестовый ориентир.
 
 ## 12. Наблюдаемость ресурсов
 
-- Sample каждые 5 с → `resource_samples` (raw 7 дней, hourly 90 дней).
-- WS `system.resource_sample` (≤1/2 с) для живых графиков System Resources; REST history для диапазонов.
-- OTel метрики: cpu, mem, disk, psi, queue_depth, effective_concurrency, admission_rejects, oom_kills, task_duration histograms.
-- Страницы: System Overview (здоровье), System Resources (графики, лимиты, effective concurrency, admission-состояние, алерты) — FRONTEND.md §8–9.
+- Sample каждые `resource_monitor_interval` (default 5 с) → `resource_samples` (raw 7 дней, hourly 90 дней); расширенный payload: discovered/available/budget/actual/ceilings/mode/pressure/reason.
+- **История динамического бюджета** → `resource_budget_history` (ts, mode, budget, reason, confidence); retention 90 дней.
+- **Статистика потребления по семействам** → `resource_usage_stats` (peak/p95 RAM, cpu_time, io, duration_p95, oom_count, admission_reject_reasons); окно агрегации.
+- WS `system.resource_sample` (≤1/2 с) и `system.budget_changed` для живых графиков/истории; REST history для диапазонов.
+- OTel метрики: cpu, mem, disk, psi, queue_depth, effective_concurrency, dynamic_budget, admission_rejects/waits, oom_kills, task_duration histograms.
+- Страницы: System Overview (здоровье), System Resources (обнаруженные/доступные/бюджет/фактические/потолки, нагрузка хоста, pressure, режим, история бюджета, причина ограничения, ручная пауза) — FRONTEND.md §3.8–3.9.
+- **Честность метрик:** если ОС/окружение не предоставляет метрики, UI показывает `degraded_observability` и не создаёт ложного впечатления точного знания свободных ресурсов.
 
-## 13. Ключевые settings (иллюстративно)
+## 13. Настройки администратора (согласованы с существующей системой settings)
 
-```
-resources.profile = "64gb"          # предварительный; фактический хост — при развёртывании
-resources.family.office = {concurrency:2, ram_per_task_gb:4, cpu_cores:2, timeout_soft:300, timeout_hard:600, max_input_mb:512}
-resources.family.ocr    = {concurrency:1, ram_per_task_gb:6, cpu_cores:4, timeout_soft:1800, timeout_hard:3600, max_input_mb:1024}
-resources.admission.disk_min_free_gb = 20
-resources.admission.disk_min_free_pct = 10
-resources.admission.queue_depth_cap = 500
-resources.psi.cpu_some_threshold = 70
-resources.psi.mem_full_threshold = 10
-resources.isolation.mode = "auto"   # cgroup_delegated | rlimits_fallback
-resources.optional_pressure = true  # применяется только при ONLYOFFICE/otel (полный режим)
-security.clamav.mode = "required"   # целевой fail-closed; off запрещён в production
-security.verapdf.enabled = true     # целевой optional-валидатор PDF/A
-quota.user_bytes = null             # Personal Server: безлимит
-```
+Концептуальный перечень задания сопоставлен с существующими ключами (без дублирования). Единицы/диапазоны/безопасные default:
 
-Изменение — только admin API, с валидацией диапазонов, аудитом и событием. Значения по умолчанию синхронизированы с PROJECT.md §7.
+| Концептуальный параметр | Ключ settings | Default (безопасный, адаптивный) | Единицы/диапазон |
+|-------------------------|---------------|----------------------------------|------------------|
+| resource_management_mode | `resources.mode` | `adaptive` | enum adaptive/performance/conservative |
+| platform_resource_ceiling | `resources.ceiling.{memory_bytes,cpu_quota,io_weight,pids}` | `null` = авто из окружения | bytes/quota/weight/count; ≥0 |
+| host_memory_reserve | `resources.reserve.memory.{pct,floor_bytes}` | pct 10, floor 1 GiB | pct 0–50; bytes ≥0 |
+| cpu_usage_ceiling | `resources.ceiling.cpu_pct` | null = авто | pct 0–100 |
+| memory_usage_ceiling | `resources.ceiling.memory_pct` | null = авто | pct 0–100 |
+| disk_free_reserve | `resources.admission.disk_min_free_gb` / `disk_min_free_pct` | 20 GiB / 10% | GiB ≥0; pct 0–50 |
+| io_pressure_thresholds | `resources.pressure.io.{some,full}` | some 20, full 10 | % avg10 |
+| cpu_pressure_thresholds | `resources.pressure.cpu.{some,full}` | some 70, full 50 | % avg10 |
+| memory_pressure_thresholds | `resources.pressure.memory.{some,full}` | some 10, full 5 | % avg10 |
+| per_job_limits | `resources.per_job.<family>.{ram_max_bytes,cpu_cores,timeout_soft,timeout_hard,max_input_bytes,nproc,fsize}` | защитные максимумы §3 | bytes/cores/s/count |
+| per_worker_limits | `resources.per_worker.<family>.{memory_max_bytes,cpu_quota,pids,concurrency_cap}` | ceilings §6; concurrency_cap null=авто | bytes/quota/count |
+| dynamic_concurrency_enabled | `resources.dynamic_concurrency` | true | bool |
+| resource_monitor_interval | `resources.monitor_interval_s` | 5 | s 1–60 |
+| recovery_hysteresis | `resources.recovery_hysteresis_s` | 300 | s 0–3600 |
+| manual_pause_dispatch | `resources.manual_pause` | false | bool |
+
+Сохранённые существующие ключи: `resources.admission.queue_depth_cap` (500), `resources.isolation.mode` (auto), `security.clamav.mode` (required), `security.verapdf.enabled` (true), `quota.user_bytes`.
+
+**Устарели (заменены adaptive-моделью, не используются как обязательные):** `resources.profile` (пресеты 64gb/32gb/16gb), фиксированные `resources.family.*.concurrency` как константы, `resources.optional_pressure`. Исторические значения сохранены в §10 как ориентиры. Значения по умолчанию **не предполагают 64 GB**; все RAM-зависимые default выражены как pct/floor/auto.
+
+Изменение — admin API + валидация диапазонов + аудит + событие. Protective per-job максимумы нельзя ослабить ниже безопасного минимума инструмента без ADR.
+
+## 14. Resource Discovery
+
+Определяет (с учётом окружения, не только физического хоста):
+- количество CPU и доступные CPU (nproc, affinity, cpuset);
+- физическую и доступную RAM (MemTotal/MemAvailable);
+- ограничения cgroups (memory.max/current, cpu.max, cpuset) и **доступную память внутри родительской cgroup**;
+- файловые системы и свободное место (statvfs);
+- доступность cgroups v2 и контроллеров (cpu/memory/io/pids);
+- возможности контроля CPU/RAM/I/O/processes;
+- текущие ограничения Docker и systemd **собственного окружения платформы** (read-only);
+- наличие swap.
+
+**Если платформа внутри контейнера/VM — не считать все ресурсы физического хоста доступными:** effective = min(host, environment limits). Результат: `DiscoveredResources{host_totals, environment_limits, effective_available, capabilities, confidence}`; кэшируется, обновляется при изменении окружения. Недоступные метрики → confidence↓ + консервативный fallback.
+
+## 15. Resource Monitor
+
+Постоянно собирает (`resource_monitor_interval`): общую загрузку CPU; загрузку CPU платформы (cgroup cpu.stat); доступную RAM; memory/CPU/I/O pressure (PSI some/full avg10/60); swap usage и активность; свободное место; disk I/O (io.stat); количество процессов (pids.current); активные задачи; очередь; потребление Worker и отдельных задач (memory.current/peak, cpu.stat). Использует PSI, cgroups v2 и системные метрики где доступно.
+
+Fallback: при недоступности PSI/части метрик — консервативные оценки, флаг `degraded_observability`, событие; UI честно отражает неполноту. Мониторинг **не является гарантией** защиты соседей (§17).
+
+## 16. Resource Budget Manager
+
+Рассчитывает динамический безопасный бюджет (§3.1) с учётом: физических и доступных ресурсов; ограничений родительских cgroups; текущей нагрузки ОС; нагрузки сторонних приложений; системного резерва; инфраструктурных процессов платформы; потребления активных Worker; прогнозируемого потребления запускаемых задач; выбранного режима; административных ограничений.
+
+Не считает всё свободное пространство RAM гарантированно доступным для немедленного использования. Публикует `DynamicBudget{mem,cpu,io,pids,per_family_targets,reason,confidence,ts}`, историю (§12) и событие `system.budget_changed`. При перезапуске восстанавливает безопасное состояние из persisted samples/settings (консервативный старт, затем адаптация).
+
+## 17. Защита других приложений («хороший сосед») и её границы
+
+Механизмы уступки/ограничения платформы:
+- **CPU:** cpu.weight (пониженный weight платформы для уступки), cpu.max ceiling, динамическое снижение запуска, обнаружение CPU pressure, admin верхний предел.
+- **RAM:** memory.current/peak/events; memory.high (мягкое) где применимо; memory.max (жёсткое); системный резерв; контроль memory pressure; раннее прекращение выдачи тяжёлых задач; OOM-защита.
+- **Disk I/O:** io PSI; io.weight/io.max где доступно; снижение активности при давлении; защита от заполнения.
+- **Disk Space:** динамический контроль свободного места; резерв под временные файлы; block загрузок/задач при критическом недостатке; безопасная очистка временных файлов по правилам.
+- **Processes:** pids.max; контроль дочерних процессов; fork-bomb защита; контроль завершения дочерних процессов после задачи.
+- **Network:** изоляция Worker сохранена; контроль исключений; возможность ограничения активности.
+
+**Запреты (без отдельного разрешения администратора):** изменять cgroups других приложений; изменять systemd-настройки сторонних сервисов; завершать чужие процессы; менять Docker-конфигурацию других контейнеров; изменять системные настройки.
+
+**Явная граница гарантии:** гарантированная защита других приложений возможна **только при корректном разделении ресурсов на уровне ОС** (cgroups/systemd/Docker-лимиты самих сторонних сервисов, заданные администратором). PSI и мониторинг позволяют реагировать на общую нагрузку, но **сами по себе не гарантируют приоритет** другим приложениям. Если другие сервисы не изолированы и не имеют собственных ограничений, Document Platform **не может гарантировать** им абсолютную неприкосновенность ресурсов. Это отражается в документации и диагностике (`neighbor_isolation: unverified` warning на System Resources; рекомендация админу изолировать соседей на уровне ОС).
+
+## 18. Обязательные тестовые сценарии (будущая реализация, этапы 20–21)
+
+1. Сервер простаивает — платформа потребляет минимум ресурсов.
+2. Поступает одна задача — запускается при наличии ресурсов.
+3. Поступает много задач — параллельность растёт в пределах безопасного бюджета.
+4. Запускается стороннее ресурсоёмкое приложение — платформа снижает интенсивность запуска новых задач.
+5. Сторонняя нагрузка исчезает — параллельность постепенно восстанавливается (гистерезис).
+6. Высокая CPU pressure — снижение нагрузки.
+7. Высокая memory pressure — остановка запуска тяжёлых задач.
+8. Недостаточно места на диске — безопасная блокировка загрузок и задач.
+9. OOM отдельной задачи — изоляция и корректная диагностика.
+10. Достижение верхнего лимита платформы — новые задачи остаются в очереди.
+11. Перезапуск Resource Manager — восстановление безопасного состояния.
+12. Недоступность PSI или части метрик — безопасный fallback.
+13. Работа на серверах с разной RAM и количеством CPU.
+14. Работа внутри контейнера с ограниченными ресурсами.
+15. Проверка, что платформа не изменяет ограничения сторонних сервисов.
+
+Дополнительно: режимы adaptive/performance/conservative меняют поведение без нарушения защитных лимитов; manual_pause/resume; anti-starvation; прогноз не отменяет protective caps.

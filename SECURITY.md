@@ -189,4 +189,5 @@ auth.login success/fail, auth.lockout, auth.refresh_reuse, password.change, apik
 - [ ] **ClamAV fail-closed**: недоступность/ошибка/недостоверный результат → файл quarantined, конвертация/скачивание запрещены; clean → обработка; угроза → quarantine+событие; повтор после восстановления; off запрещён в production-профиле.
 - [ ] Sandbox: попытка выхода за workdir/сеть блокируется и классифицируется.
 - [ ] Аудит покрывает §15; append-only права подтверждены.
+- [ ] Adaptive Resource Management (D-042): protective per-job/per-worker/platform caps не нарушены ни в одном режиме; neighbor_isolation diagnostics (гарантия защиты соседей только при OS-изоляции, мониторинг ≠ гарантия); fallback при недоступных метриках; Worker без Docker socket; ограничения сторонних сервисов не изменяются.
 - [ ] pip-audit/npm audit без критических уязвимостей.

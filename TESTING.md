@@ -30,7 +30,7 @@
 ## 3. Unit-тесты (правила)
 
 - Каждый модуль: публичный интерфейс покрыт; внешние зависимости — моки/фейки (FS — tmp_path, БД — in-memory fake или test-PG для репозиториев).
-- Обязательные наборы: state machine задач (все переходы + запретные), идемпотентность создания, backoff/классы ошибок, admission-решения, scheduler-регулирование (PSI-сценарии таблично), QA verdict-логика, сигнатуры MIME, sanitize имён, retention/GC-логика, refresh rotation/reuse, rate-limit/lockout.
+- Обязательные наборы: state machine задач (все переходы + запретные), идемпотентность создания, backoff/классы ошибок, admission-решения (включая wait/queued при нехватке ресурсов), Dynamic Scheduler-регулирование и Resource Budget Manager (PSI-сценарии таблично, режимы adaptive/performance/conservative, anti-starvation, fallback при недоступных метриках), QA verdict-логика, сигнатуры MIME, sanitize имён, retention/GC-логика, refresh rotation/reuse, rate-limit/lockout.
 - Покрытие (line): ядро (jobs, storage, events, auth, resources, file_security, quality) ≥ 85%; backend суммарно ≥ 80%; frontend shared/ui ≥ 80%. Gate в CI.
 - Тесты детерминированы: время/uuid/random — инжектируемые clock/id-провайдеры.
 
@@ -96,7 +96,7 @@
 
 Метрики: peak RSS (cgroup memory.peak), p50/p95 длительности, dispatch latency, queue depth, PSI, OOM-kill count, ошибки.
 
-**Критерии подтверждения профиля**: 0 OOM при базовой concurrency; p95 в soft timeout; PSI в порогах §9 RESOURCE_MANAGEMENT; очередь дренируется; восстановление после пика без вмешательства. Результат — уточнённые settings + ADR-корректировка профиля + отчёт.
+**Критерии подтверждения адаптивной модели (D-042)**: 0 OOM хоста/платформы при защитных лимитах; per-job OOM изолирован; p95 в soft timeout; PSI в порогах; динамический бюджет сходится с фактическим потреблением; очередь дренируется; восстановление после пика без вмешательства; соседние приложения не деградируют при OS-изоляции; protective caps не нарушены ни в одном режиме. Обязательные сценарии — RESOURCE_MANAGEMENT.md §18 (15 сценариев: простой/одна задача/много задач/сторонняя нагрузка/исчезновение нагрузки/CPU pressure/memory pressure/disk critical/OOM задачи/потолок платформы/перезапуск Resource Manager/недоступность PSI/разные RAM-CPU/ограниченный контейнер/неизменность ограничений соседей). Результат — уточнённые protective caps/оценки/пороги в settings + ADR + отчёт; исторический профиль 64 GB используется как тестовый ориентир, не как обязательная конфигурация.
 
 ## 10. Security-тесты
 
@@ -108,7 +108,7 @@
 
 ## 11. Chaos/Recovery-тесты
 
-Сценарии RECOVERY.md §9 автоматизируются (compose kill/pause/fill): worker crash, api crash, Redis outage, disk full, object corruption, tool hang, duplicate delivery, WS→SSE→polling, **clamd outage (fail-closed: конвертация запрещена, rescan после восстановления)**, **offsite repository outage (alert, локальные наборы целы)**. Критерий: нет потери данных/невосстановимого состояния; алерты срабатывают; восстановление в RTO.
+Сценарии RECOVERY.md §9 автоматизируются (compose kill/pause/fill): worker crash, api crash, Redis outage, disk full, object corruption, tool hang, duplicate delivery, WS→SSE→polling, **clamd outage (fail-closed: конвертация запрещена, rescan после восстановления)**, **offsite repository outage (alert, локальные наборы целы)**. Дополнительно adaptive-сценарии (RESOURCE_MANAGEMENT.md §18): сторонняя ресурсоёмкая нагрузка → снижение запуска; исчезновение нагрузки → восстановление; CPU/memory/io pressure → реакции; перезапуск Resource Manager → безопасный старт; недоступность PSI/метрик → консервативный fallback; разные RAM/CPU; ограниченный контейнер; неизменность ограничений сторонних сервисов. Критерий: нет потери данных/невосстановимого состояния; алерты срабатывают; восстановление в RTO; защитные лимиты не нарушены.
 
 ## 12. CI-пайплайн (план этапа 1)
 
@@ -134,4 +134,4 @@ Flaky-политика: тест помечается flaky → карантин
 
 ## 14. Соответствие этапам
 
-Обязательные тесты каждого этапа перечислены в IMPLEMENTATION_PLAN.md (раздел «Обязательные тесты»); данный документ задаёт общие правила и инфраструктуру. Этап 21 консолидирует: полный golden, load-подтверждение профиля, security-чеклист (HSTS-only-public, ClamAV fail-closed), chaos (включая clamd/offsite outage), local + offsite restore drill, e2e+a11y.
+Обязательные тесты каждого этапа перечислены в IMPLEMENTATION_PLAN.md (раздел «Обязательные тесты»); данный документ задаёт общие правила и инфраструктуру. Этап 21 консолидирует: полный golden, load-подтверждение адаптивной модели (D-042, 15 сценариев RESOURCE_MANAGEMENT.md §18), security-чеклист (HSTS-only-public, ClamAV fail-closed), chaos (включая clamd/offsite outage и pressure-сценарии), local + offsite restore drill, e2e+a11y.

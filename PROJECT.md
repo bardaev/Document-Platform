@@ -34,7 +34,7 @@ Document Platform — расширяемая серверная платформ
 4. Событийная система на PostgreSQL (Outbox) с realtime-доставкой WebSocket/SSE.
 5. Веб-интерфейс Material Design 3 (9 страниц, единая дизайн-система).
 6. Безопасный публичный доступ: Argon2id, JWT, Refresh Rotation, API Keys, Rate Limiting, изоляция конвертеров, карантин файлов.
-7. Управление ресурсами: стартовый профиль для 64 GB RAM, динамическая параллельность, защита от перегрузки.
+7. Управление ресурсами: Adaptive Resource Management (D-042) — авто-обнаружение ресурсов окружения, динамический безопасный бюджет, использование свободных ресурсов, снижение запуска при нагрузке соседей, три режима (adaptive default/performance/conservative), защитные per-job/per-worker/platform лимиты; независимость от конфигурации сервера.
 8. Резервное копирование, проверяемое восстановление, контролируемые обновления.
 9. Наблюдаемость: OpenTelemetry, health-эндпоинты, страницы System Overview / System Resources.
 
@@ -178,7 +178,8 @@ pytest (unit/integration), Vitest + Testing Library (frontend unit), Playwright 
 | TLS (целевой) | public + ACME Caddy; HSTS только public; LAN/VPN — доверенные сертификаты без HSTS; dev без домена не блокируется (D-031) |
 | ClamAV | целевой required fail-closed; off только dev (D-017) |
 | veraPDF | включён в целевой optional-набор; при недоступности — warn pdfa_unverified (D-014) |
-| Ресурсный профиль 64 GB / 8 ядер | office 2×4 GB, pdf 2×2 GB, ocr 1×6 GB, image 2×2 GB, text 2×1 GB — предварительный расчётный (D-011/D-040); фактический хост — при развёртывании, подтверждение — этап 21 |
+| Управление ресурсами | Adaptive Resource Management (D-042): режим adaptive (default) / performance / conservative; авто-обнаружение окружения + динамический безопасный бюджет; защитные per-job max: office 4 GB, pdf 2 GB, ocr 6 GB, image 2 GB, text 1 GB (protective caps, не бюджеты) |
+| Исторический ресурсный ориентир | 64 GB / 8 ядер, стартовые concurrency 2/2/1/2/2 — тестовый пример (D-040), не обязательная конфигурация и не динамический бюджет (RESOURCE_MANAGEMENT.md §10) |
 
 ## 8. Роли и доступ
 
@@ -198,7 +199,7 @@ pytest (unit/integration), Vitest + Testing Library (frontend unit), Playwright 
 | CONVERSION_ENGINE.md | Conversion Router, инструменты, матрица форматов |
 | STORAGE.md | Файловое хранилище, tus, дедупликация, Range, GC |
 | TASK_QUEUE.md | Celery, статусы, повторы, отмена, batch, Outbox |
-| RESOURCE_MANAGEMENT.md | Лимиты, cgroups, Admission, Scheduler, профиль 64 GB |
+| RESOURCE_MANAGEMENT.md | Adaptive Resource Management: Discovery/Monitor/Budget/Dynamic Scheduler, режимы, cgroups, защита соседей, защитные лимиты |
 | SECURITY.md | Аутентификация, токены, rate limiting, заголовки, сеть |
 | FILE_SECURITY.md | Проверка файлов, карантин, вредоносные документы |
 | QUALITY_ASSURANCE.md | Профили, проверки, Quality Report, visual regression |
@@ -217,7 +218,7 @@ pytest (unit/integration), Vitest + Testing Library (frontend unit), Playwright 
 
 1. Все 23 этапа IMPLEMENTATION_PLAN.md приняты по критериям.
 2. Golden-тесты подтверждают заявленную матрицу форматов; непроверенные пары не заявлены.
-3. Нагрузочный тест на целевом сервере подтвердил или скорректировал ресурсный профиль.
+3. Нагрузочные тесты подтвердили адаптивное управление ресурсами (D-042): динамический бюджет, защита соседей, поведение при pressure CPU/RAM/IO, восстановление после перегрузки; protective caps уточнены измерениями.
 4. Тесты восстановления из бэкапа выполнены успешно: local restore drill + обязательный offsite (restic) backup/check/restore drill.
 5. Тесты восстановления после сбоя Worker/процессов пройдены (chaos-сценарии), включая ClamAV fail-closed.
 6. Security-чеклист SECURITY.md закрыт; публичный доступ только через Caddy; целевой TLS public+ACME, HSTS только public; ClamAV required fail-closed подтверждён.

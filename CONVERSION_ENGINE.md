@@ -30,7 +30,7 @@
 2. Отобрать активные плагины, чьи capabilities содержат пару `(from, to)` и поддержку профиля.
 3. Если пар нет — проверить **многошаговые маршруты** через промежуточные форматы (граф capabilities, поиск пути длиной ≤3; пример: `md → html → pdf`).
 4. Если кандидатов несколько — политика выбора: явный `options.engine` > профильные предпочтения (fidelity_first → основной движок семейства) > health > ресурсная стоимость.
-5. Собрать `ConversionPlan`: шаги, параметры профиля (QA.profile_params), таймауты, ресурсный класс.
+5. Собрать `ConversionPlan`: шаги, параметры профиля (QA.profile_params), таймауты, ресурсный класс (`resource_class` = защитные per-job максимумы + оценка потребления для прогноза динамического бюджета, D-042; не фиксированный бюджет).
 6. Admission: размер входа ≤ per-family cap; оценка work-места.
 7. Нет маршрута → 422 `unsupported_conversion` + `details.available_targets` (из матрицы).
 
@@ -106,7 +106,7 @@ ONLYOFFICE Docs Community Edition, conversion API (`/converter`): POST с фай
 - `ocrmypdf --language rus+eng --deskew --rotate-pages --skip-text --optimize <0..3> --output-type <pdf|pdfa-2b> --jobs <n> <input> <output>`.
 - Ghostscript — транзитивная зависимость OCRmyPDF (PDF/A output); фиксируется в образе.
 - Tesseract напрямую: image → txt/tsv (confidence для QA).
-- Таймауты 1800/3600 с; лимит 6 GB; concurrency 1 (профиль 64 GB). `--jobs` внутри задачи ограничивается 2 (не множить процессы сверх лимита).
+- Таймауты 1800/3600 с; защитный per-job max 6 GB; concurrency динамическая (D-042, стартовый ориентир 1). `--jobs` внутри задачи ограничивается 2 (не множить процессы сверх лимита).
 - PDF/A: output-type pdfa-2b; валидация veraPDF (включён в целевую конфигурацию, D-014/Q-004) — при недоступности валидатора verdict не может быть pass для archival-проверки PDF/A (максимум warn с пометкой «не валидировано»).
 
 ### 5.8 libvips + ImageMagick (image, обязательный)

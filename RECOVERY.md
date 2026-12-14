@@ -1,0 +1,119 @@
+# RECOVERY.md — Восстановление после сбоев
+
+Версия: 1.0 (ЭТАП 0). Принцип Recoverable. PostgreSQL — источник истины; всё остальное восстанавливаемо из него + бэкапов.
+
+Целевые показатели (Personal Server, предварительные):
+- **RPO ≤ 5 мин** (WAL archive_timeout=300 + непрерывное архивирование; BACKUP_RESTORE.md).
+- **RTO ≤ 15 мин** для перезапуска хоста/сервисов; **≤ 2 ч** для полного восстановления из бэкапа (зависит от объёма objects).
+
+---
+
+## 1. Таксономия сбоев
+
+| Сбой | Обнаружение | Влияние | Восстановление | Автоматизация |
+|------|-------------|---------|----------------|---------------|
+| Crash Worker / убийство процесса | lease expired (sweep 30 с), celery worker_lost | задача зависает в processing | sweep → retrying/failed; повторный dispatch; чистый workdir | авто (см. §2) |
+| Зависание задачи (инструмент не отвечает) | soft/hard timeout | задача занимает слот | SIGTERM группы → SIGKILL → transient retry | авто |
+| Crash API | healthcheck /healthz, restart policy | REST/WS недоступны; события копятся в outbox | docker restart; startup reconciliation; клиенты reconnect+catch-up | авто |
+| PostgreSQL недоступен | readyz, ошибки подключения | запись невозможна; чтение деградирует | restart; при повреждении — PITR из basebackup+WAL | полуавто (runbook) |
+| Redis недоступен/потерян | readyz, broker errors | dispatch/pubsub/rate-limit встают; **данные не теряются** | restart; rebuild подписок; повторный dispatch из PG; клиенты catch-up | авто |
+| Disk full | disk free < 5%, PSI io | приём и конвертация блокируются | emergency pause; очистка work/staging/GC; расширение тома; alert | авто-пауза + ручной разбор |
+| Потеря питания / рестарт хоста | старт сервисов | незавершённые задачи/загрузки | reconciliation; tus докачка; leases; WAL recovery PG | авто |
+| Частичная загрузка / сироты staging | expiration 24 ч, orphan sweep | мусор на диске | очистка staging; сессии expired | авто |
+| Повреждение объекта (SHA256 mismatch) | integrity_audit | файл недоступен достоверно | alert; file-level restore из бэкапа; scan_status=error | авто-детект + ручной restore |
+| Потеря/дубль события | seq gap у клиента; published_at NULL | UI временно не обновлён | catch-up REST; relay повторяет unpublished; дедуп по id | авто |
+| Crash/побег плагина | exit codes, sandbox violations | задача failed; версия плагина quarantined | alert; rollback версии; ручной разбор | авто-изоляция |
+| Ошибка обновления | health-gates, canary | деградация сервиса | rollback образов/миграций/плагина (UPDATE_MANAGEMENT.md) | полуавто |
+| Потеря metadata/ (превью) | 404 превью, sweep | только UI-производные | регенерация фоновыми задачами | авто |
+
+## 2. Lease sweep и worker_lost
+
+Каждые 30 с (maintenance):
+
+1. `SELECT jobs WHERE status IN ('processing','validating') AND lease_expires_at < now()`.
+2. Для каждой: транзакция — attempts < max → `retrying` (error.code=`worker_lost`, next_retry_at=backoff) + outbox; иначе → `failed`. Запись `job_attempts` закрывается (status, worker_lost).
+3. `cancel_requested` с истёкшим lease → `cancelled`.
+4. Осиротевшие workdir этих задач — очистка (задача будет перезапущена с чистого каталога).
+5. > 3 lease expirations за 5 мин → alert critical (нестабильность Worker/хоста).
+
+Heartbeat Worker: каждые 15 с продлевает lease на 60 с отдельным потоком; если heartbeat не может продлить (БД недоступна) — Worker приостанавливает запуск новых шагов и завершает текущий subprocess безопасно (не пишет результат без валидного lease).
+
+## 3. Startup reconciliation
+
+При старте `api`:
+1. Проверка PG/Redis/FS (readyz), применение settings.
+2. Захват advisory lock relay; повторная публикация unpublished outbox (идемпотентно).
+3. Переподписка WS/SSE gateway на Redis-каналы.
+4. Dispatch sweep: queued-задачи без прогресса > 5 мин → повторная диспетчеризация.
+
+При старте `worker`:
+1. Регистрация worker_id; проверка своих «зависших» lease (предыдущий incarnation) — sweep заберёт.
+2. Проверка sandbox-окружения (cgroup delegation mode, лимиты, workdir).
+3. Готовность к приёму (prefetch 1).
+
+При старте `tusd`: сессии в staging сверяются с upload_sessions; expired — termination.
+
+## 4. Потеря Redis (полная)
+
+Redis не хранит истину. Последствия и действия:
+
+- Celery-сообщения в broker теряются → queued/processing задачи остаются в PG; Recovery повторно диспетчеризует queued (dispatch sweep) и забирает processing по lease sweep. Дедупликация результатов — по SHA256 и lease_token.
+- Pub/sub теряется → gateway переподписывается; клиенты догоняют через REST `after_seq`.
+- Rate-limit счётчики и ws-tickets сбрасываются → клиенты получают новые tickets; кратковременное ослабление лимитов допустимо (блокировки перебора — в PG, не теряются).
+- Кэш settings/queries сбрасывается → перечитывается из PG.
+- API в это время: чтение работает; создание задач принимается (outbox в PG), dispatch возобновится после восстановления Redis; при длительной недоступности — 503 на создание с понятной ошибкой.
+
+Восстановление: restart Redis (AOF everysec для broker-БД минимизирует потери, но не является гарантией — истина в PG).
+
+## 5. PostgreSQL сбой
+
+- Кратковременная недоступность: API 503 на запись, retry-логика клиентов; Worker heartbeat не продлевает lease → задачи безопасно забираются sweep после восстановления.
+- Повреждение данных: PITR — последний weekly basebackup + WAL до точки сбоя (BACKUP_RESTORE.md §6). Логический дамп — для частичного/переносимого восстановления.
+- После восстановления БД: startup reconciliation + integrity_audit (FS ↔ БД).
+
+## 6. Disk full / emergency
+
+1. free < 10%: block новых загрузок/задач (admission), alert warning.
+2. free < 5%: emergency — пауза dispatch всех семейств, остановка приёма, alert critical.
+3. Авто-очистка безопасного: workdir терминальных задач, expired staging, metadata LRU, retention-очередь вне расписания.
+4. Пользовательские данные (objects/trash) автоматически **не удаляются** сверх согласованной retention; ручное расширение тома или purge по явному решению.
+5. После освобождения: пауза снимается гистерезисом (free > 12% в течение 5 мин).
+
+## 7. Integrity audit
+
+Периодически (еженедельно полный + ежедневный sampling 1%):
+
+- objects: SHA256 на диске == БД; наличие файла для каждой строки; строка для каждого файла (сироты FS → отчёт, безопасная очистка после подтверждения).
+- files: object_id существует; ref_count == числу ссылок (drift → транзакционная коррекция с аудитом).
+- jobs: терминальные задачи без outputs при succeeded → alert (не должно происходить; инвариант).
+- events: unpublished старше 10 мин → alert relay.
+- Отчёт: событие `system.maintenance` + notification admin; расхождения пользовательских данных — только alert, без автоудаления.
+
+## 8. Полная потеря хранилища
+
+Порядок (runbook детально в BACKUP_RESTORE.md §6): секреты → каталоги → objects из snapshot → PG PITR → плагины (пакеты-объекты) → старт сервисов → reconciliation → integrity_audit → smoke. Регенерация metadata/ — фоном.
+
+## 9. Chaos-тесты (этап 21)
+
+Сценарии (автоматизированные, на тестовом окружении):
+1. kill -9 worker-office во время конвертации → задача retrying→succeeded, без дублей результатов.
+2. kill api во время загрузки → tus докачка, файл ready.
+3. Остановка Redis на 5 мин → накопление outbox, восстановление доставки, catch-up клиентов.
+4. Заполнение диска до 96% → emergency pause, очистка, снятие паузы.
+5. Повреждение объекта (flip байт) → integrity_audit детектирует, restore.
+6. Зависание инструмента (sleep-заглушка в тестовом плагине) → timeout, kill, retry.
+7. Дубль Celery-сообщения → идемпотентный no-op.
+8. Обрыв WS → SSE fallback → polling; догон событий без потерь.
+
+Критерий: ни один сценарий не приводит к потере пользовательских данных или невосстановимому состоянию; все алерты срабатывают.
+
+## 10. Быстрый runbook (оператор)
+
+| Симптом | Первые действия |
+|---------|-----------------|
+| Задачи висят в processing | System Resources → lease expirations; логи worker; restart worker; sweep заберёт |
+| Очередь растёт, dispatch стоит | admission-состояние (disk/PSI/пауза); устранить причину; пауза снимется гистерезисом |
+| UI не обновляется | WS/SSE статус; `/events?after_seq=`; Redis health; relay unpublished |
+| Файл не скачивается | files.status/scan_status; quarantine-политика; integrity объекта |
+| Бэкап не выполнялся > 36 ч | backup job логи; место на томе backups; ручной `POST /backups` |
+| После обновления деградация | UPDATE_MANAGEMENT.md rollback; health-gates |

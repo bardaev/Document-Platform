@@ -1,0 +1,358 @@
+# API_SPECIFICATION.md — Контракт API Document Platform
+
+Версия: 1.0 (ЭТАП 0). Принцип API-first: этот контракт един для веб-интерфейса, CLI и сторонних клиентов. Приватных «фронтовых» эндпоинтов нет. Реализация — этап 5+; OpenAPI генерируется FastAPI и является машиночитаемым источником контракта.
+
+---
+
+## 1. Общие положения
+
+| Параметр | Значение |
+|----------|----------|
+| Base URL | `https://<host>/api/v1` |
+| Транспорт | HTTPS (Caddy). Внутренний HTTP только в docker-сети |
+| Формат | JSON (UTF-8); загрузка — tus (`/files/tus/`); выдача — потоковая с Range |
+| Версионирование | URI `/api/v1`; внутри v1 — только обратно совместимые (аддитивные) изменения; breaking → `/api/v2` |
+| Аутентификация | `Authorization: Bearer <access_jwt>` или `Authorization: ApiKey <dpk_...>`; refresh — HttpOnly cookie; WS/SSE — одноразовый ticket |
+| Время | ISO 8601 UTC (`2026-12-14T02:30:00Z`) |
+| Идентификаторы | UUID v4 (кроме `events.seq` — bigint) |
+| Request ID | Каждый ответ содержит `X-Request-Id`; ошибки включают его в тело |
+
+### 1.1 Principals
+
+- **User JWT**: access 15 мин (HS256), claims: `sub` (user_id), `role`, `iat`, `exp`, `jti`, `typ=access`.
+- **API Key**: префикс `dpk_`, scopes: `files:read`, `files:write`, `jobs:read`, `jobs:write`, `notifications:read`, `admin:*` (только admin). Проверка scope на каждом эндпоинте.
+- **WS/SSE ticket**: одноразовый, TTL 30 с, получается авторизованным POST `/auth/ws-ticket`.
+
+### 1.2 Матрица доступа (укрупнённо)
+
+| Группа | user | admin | API key scope |
+|--------|------|-------|---------------|
+| auth/me, password, api-keys, sessions | свои | свои | — (только JWT) |
+| files, folders, uploads | свои | все (чтение/админ-операции) | files:read / files:write |
+| jobs, batches | свои | все | jobs:read / jobs:write |
+| converters (каталог capabilities) | да | да | jobs:read |
+| plugins управление | нет | да | admin:* |
+| users, settings, audit, backups, maintenance | нет | да | admin:* |
+| system overview/resources | да (без секретов) | да (полно) | jobs:read |
+| events/notifications | свои | свои + system-канал | notifications:read / jobs:read |
+
+## 2. Ошибки
+
+Единый envelope (все 4xx/5xx):
+
+```json
+{
+  "error": {
+    "code": "admission_rejected",
+    "message": "Недостаточно свободного места на диске для приёма задачи",
+    "details": {"disk_free_bytes": 10737418240, "required_bytes": 21474836480},
+    "request_id": "3f2b...-uuid"
+  }
+}
+```
+
+| HTTP | code | Когда |
+|------|------|-------|
+| 400 | `validation_error` | Невалидное тело/параметры (details — по полям) |
+| 401 | `unauthorized` | Нет/невалиден/истёк токен, ключ, ticket |
+| 403 | `forbidden` | Нет прав/scope; `scan_blocked` — файл заблокирован политикой |
+| 404 | `not_found` | Сущность не существует или не принадлежит principal |
+| 409 | `conflict` / `name_conflict` / `idempotency_conflict` | Конфликт имени; тот же Idempotency-Key с другим телом |
+| 410 | `gone` | Объект удалён retention/GC |
+| 413 | `payload_too_large` | Превышен лимит размера (загрузки/тела) |
+| 415 | `unsupported_media_type` | Неподдерживаемый тип содержимого |
+| 422 | `unsupported_conversion` | Нет маршрута input→target/profile (см. Conversion Router) |
+| 422 | `quality_failed` | Результат не прошёл QA (вердикт fail) |
+| 429 | `rate_limited` | Превышен лимит; заголовок `Retry-After` |
+| 429 | `quota_exceeded` | Квота пользователя (место/активные задачи) |
+| 503 | `admission_rejected` | Перегрузка/нет ресурсов; `Retry-After` |
+| 503 | `service_unavailable` | Зависимость недоступна (БД/Redis) |
+| 500 | `internal` | Внутренняя ошибка (request_id для диагностики) |
+
+Ошибки не раскрывают внутренности (stack traces, SQL, пути FS) наружу; детали — только в логах/трассировке.
+
+## 3. Пагинация, фильтры, идемпотентность
+
+- **Keyset-пагинация**: `?limit=<1..200, default 50>&cursor=<opaque>`. Ответ: `{"items": [...], "next_cursor": "..."|null}`. OFFSET не используется.
+- **Сортировка**: `sort=<field>` (`created_at`, `name`, `size`, `priority`; префикс `-` для DESC). Поля whitelisted.
+- **Фильтры**: per-endpoint (status, family, mime, folder_id, q — поиск по имени).
+- **Idempotency-Key**: обязателен для `POST /jobs`, `POST /batches`; рекомендуется для upload-create. Хранится в `jobs.idempotency_key` (unique per owner). Повтор с тем же ключом и телом → исходный ответ (200); с другим телом → 409 `idempotency_conflict`. TTL ключа — 30 дней.
+- **Rate limit headers**: `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` (unix seconds); при 429 — `Retry-After`.
+- **Условные запросы**: ETag (SHA256 объекта) для download; `If-None-Match` → 304; `If-Range` для Range.
+
+## 4. REST эндпоинты
+
+### 4.1 Authentication
+
+| Метод | Путь | Описание | Тело/параметры | Ответ |
+|-------|------|----------|----------------|-------|
+| POST | `/auth/login` | Вход | `{username, password}` | 200 `{access_token, token_type:"bearer", expires_in:900, user}` + Set-Cookie refresh |
+| POST | `/auth/refresh` | Ротация refresh | cookie `dp_refresh` | 200 `{access_token, expires_in}` + новый cookie; reuse → 401 + отзыв семейства |
+| POST | `/auth/logout` | Выход | cookie + access | 204; отзыв семейства refresh |
+| GET | `/auth/me` | Текущий principal | — | 200 `{id, username, role, created_at, quota}` |
+| POST | `/auth/password` | Смена пароля | `{current_password, new_password}` | 204; отзыв всех refresh-семейств |
+| GET | `/auth/sessions` | Активные сессии | — | 200 `{items:[{family_id, created_at, ip, user_agent, current}]}` |
+| DELETE | `/auth/sessions/{family_id}` | Завершить сессию | — | 204 |
+| POST | `/auth/ws-ticket` | Ticket для WS/SSE | — | 200 `{ticket, expires_in:30}` |
+| GET | `/auth/api-keys` | Список ключей | — | 200 `{items:[{id, name, key_prefix, scopes, expires_at, last_used_at, created_at}]}` |
+| POST | `/auth/api-keys` | Создать ключ | `{name, scopes[], expires_at?}` | 201 `{...key, secret}` — secret показывается один раз |
+| DELETE | `/auth/api-keys/{id}` | Отозвать ключ | — | 204 |
+
+Login rate limit: 5/мин на IP+username; блокировки — SECURITY.md §6. Cookie refresh: `dp_refresh`, HttpOnly, Secure, SameSite=Strict, Path=`/api/v1/auth`, Max-Age 30 дней.
+
+### 4.2 Users (admin)
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| GET | `/users` | Список (cursor) |
+| POST | `/users` | Создать `{username, role, password}` (регистрация закрыта, D-021) |
+| GET | `/users/{id}` | Карточка + квоты |
+| PATCH | `/users/{id}` | `{is_active, role, quota}` |
+| POST | `/users/{id}/unlock` | Снять блокировку перебора |
+| DELETE | `/users/{id}` | Деактивация (данные не удаляются; удаление данных — отдельная явная процедура с бэкапом) |
+
+### 4.3 Files
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| GET | `/files` | Список: `folder_id, status, q, mime, sort, cursor, limit`. По умолчанию status=ready |
+| GET | `/files/{id}` | Метаданные `{id, name, size, sha256, mime_type, status, scan_status, folder_id, created_at, origin_job_id, preview_available}` |
+| GET | `/files/{id}/download` | Потоковая выдача; `Range: bytes=start-end` → 206 + `Content-Range`; ETag=sha256; `Content-Disposition: attachment` |
+| GET | `/files/{id}/preview` | Inline-превью (PDF/image/text); sanitization; CSP sandbox-заголовки |
+| GET | `/files/{id}/thumbnail` | WebP 320px из `metadata/previews` |
+| PATCH | `/files/{id}` | `{name?, folder_id?}` — переименование/перемещение |
+| POST | `/files/{id}/trash` | В корзину (status=trashed) |
+| POST | `/files/{id}/restore` | Из корзины |
+| DELETE | `/files/{id}` | Безвозвратное удаление (только из trashed; явное действие; ref_count--) |
+| POST | `/files/{id}/rescan` | Повторное сканирование (admin) |
+
+Публичные «download-url» с подписанными ссылками в v1 не выдаются: скачивание только авторизованным стримом.
+
+Download: чанки 8 MiB, один Range за запрос (multipart ranges не поддерживаются в v1), `Accept-Ranges: bytes`, поддержка докачки. Права: владелец или admin; каждое скачивание — аудит (батчинг для частых запросов).
+
+### 4.4 Folders
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| GET | `/folders` | `?parent_id=` (дети) или `?tree=1` (дерево владельца) |
+| POST | `/folders` | `{name, parent_id?}` |
+| GET | `/folders/{id}` | Метаданные + счётчики |
+| PATCH | `/folders/{id}` | `{name?, parent_id?}` (запрет циклов) |
+| POST | `/folders/{id}/trash` | Каскадно в корзину (файлы+подпапки) |
+| POST | `/folders/{id}/restore` | Восстановление |
+| DELETE | `/folders/{id}` | purge (только пустая/trashed; явное действие) |
+
+### 4.5 Uploads (tus)
+
+Клиент работает с tusd через Caddy по пути `/files/tus/` (протокол tus 1.0.0):
+
+| Метод | Путь | Назначение |
+|-------|------|------------|
+| OPTIONS | `/files/tus/` | Discovery: `Tus-Version: 1.0.0`, `Tus-Extension: creation,termination,expiration`, `Tus-Max-Size: 5368709120` |
+| POST | `/files/tus/` | Creation: `Upload-Length`, `Upload-Metadata: filename <b64>,folder_id <b64>,filetype <b64>`; Authorization обязателен |
+| HEAD | `/files/{tus_id}` | `Upload-Offset`, `Upload-Length` (докачка) |
+| PATCH | `/files/tus/{id}` | Чанки (`Content-Type: application/offset+octet-stream`) |
+| DELETE | `/files/tus/{id}` | Отмена загрузки |
+
+Hooks tusd → внутренние эндпоинты API (не публичные, только docker-сеть):
+
+- `pre-create`: проверка JWT/API-key, Admission (quota, size cap, disk), создание `upload_sessions`, возврат разрешённых metadata. Отказ → tusd отдаёт 4xx клиенту.
+- `post-receive`: обновление offset (throttle).
+- `post-finish`: потоковый SHA256, promote staging → quarantine, `files(status=quarantined)` + outbox `file.scan` (одна транзакция), постановка scan-задачи через relay.
+- `post-terminate`: отмена сессии, очистка staging.
+
+Статус загрузки для клиента: `GET /api/v1/uploads/{id}` → `{status, offset, file_id?, scan_status?}`; финал — WS-событие `file.ready` / `file.quarantined`. Незавершённые сессии живут 24 ч.
+
+### 4.6 Jobs / Batches
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| POST | `/jobs` | Создать конвертацию. Header `Idempotency-Key`. Тело ниже. 202 `{job}`; повтор ключа → 200 |
+| POST | `/batches` | Пакет: `{items:[{input_file_ids, target_format, profile?, options?}], policy:{on_error:"continue"\|"fail_fast"}, priority?}` → 202 `{parent, children[]}` |
+| GET | `/jobs` | Фильтры: `status, family, type, parent_id, q, from, to, sort, cursor` |
+| GET | `/jobs/{id}` | Полная карточка: status, progress, stage, attempts, plan, error, quality_verdict, inputs[], outputs[], timestamps |
+| GET | `/jobs/{id}/attempts` | История попыток |
+| GET | `/jobs/{id}/quality-report` | QualityReport (QUALITY_ASSURANCE.md §6) |
+| POST | `/jobs/{id}/cancel` | → cancel_requested (queued/validating/processing/retrying); 202 `{job}` |
+| POST | `/jobs/{id}/retry` | Ручной повтор failed/cancelled → queued (новая попытка, аудит) |
+| GET | `/jobs/{id}/outputs` | Список файлов-результатов (скачивание через `/files/{id}/download`) |
+| GET | `/batches/{id}` | Parent + сводка детей `{total, succeeded, failed, cancelled, progress}` |
+| POST | `/batches/{id}/cancel` | Отмена всех незавершённых детей |
+
+Тело `POST /jobs`:
+
+```json
+{
+  "type": "convert",
+  "input_file_ids": ["uuid"],
+  "target_format": "pdf",
+  "profile": "fidelity_first",
+  "options": {"pdf": {"pdfa": false, "linearize": true}},
+  "priority": 5
+}
+```
+
+Ответ 202:
+
+```json
+{
+  "job": {
+    "id": "uuid", "status": "queued", "family": "office", "type": "convert",
+    "priority": 5, "progress": 0, "stage": null,
+    "profile": "fidelity_first", "plan": {"plugin": "office-libreoffice", "steps": ["convert"]},
+    "created_at": "2026-12-14T12:00:00Z"
+  }
+}
+```
+
+Правила: конвертация в HTTP-запросе не выполняется; admission может отклонить (503/429 + Retry-After); `unsupported_conversion` (422) содержит `details.available_targets` из capabilities. Статусы и переходы — TASK_QUEUE.md.
+
+### 4.7 Converters / Plugins
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| GET | `/converters` | Матрица capabilities: `{items:[{plugin, version, status, health, input_formats[], output_formats[], pairs:[{from,to,profiles[]}], resource_class}]}` |
+| GET | `/converters/{name}` | Детали конвертера |
+| GET | `/plugins` | (admin) Установленные плагины + версии |
+| GET | `/plugins/{name}` | (admin) Манифест, версии, health |
+| POST | `/plugins` | (admin) Установка: multipart package или `{source_url, sha256}`; статус installed (не активен) |
+| POST | `/plugins/{name}/activate` | (admin) `{version}`; canary-проверка перед активацией |
+| POST | `/plugins/{name}/disable` | (admin) |
+| POST | `/plugins/{name}/update` | (admin) staged: `{version, sha256}` → verify → approve → canary → activate |
+| GET | `/plugins/{name}/versions` | (admin) История версий для rollback |
+| DELETE | `/plugins/{name}` | (admin) Удаление (только disabled; данные пользователей не затрагиваются) |
+
+### 4.8 Events / Realtime
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| GET | `/events` | История: `after_seq, type, aggregate_type, aggregate_id, limit`. user — свои; admin — + system |
+| GET | `/events/stream` | SSE: `?ticket=<ws_ticket>&after_seq=`; `text/event-stream` |
+| WS | `/api/v1/ws?ticket=` | Основной realtime-транспорт (§6) |
+
+### 4.9 Notifications
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| GET | `/notifications` | `unread, type, cursor`; ответ включает `unread_count` |
+| POST | `/notifications/{id}/read` | Прочитано |
+| POST | `/notifications/read-all` | Всё прочитано |
+| GET/PATCH | `/notifications/preferences` | `{channels:{in_app:true}, types:{job_done:true,...}}` |
+
+### 4.10 System / Settings / Audit / Backups (admin где указано)
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| GET | `/system/overview` | Здоровье сервисов, версии, uptime, глубины очередей, статус бэкапа/обновлений |
+| GET | `/system/resources` | Текущий snapshot: CPU/RAM/disk/PSI, лимиты и effective concurrency по семействам, admission-состояние |
+| GET | `/system/resources/history` | `from, to, bucket=raw\|hourly` |
+| GET | `/system/health` | Публичный минимальный `{status:"ok"\|"degraded"}` (через Caddy) |
+| GET | `/settings` | (admin) Несекретные настройки |
+| PATCH | `/settings` | (admin) `{key:value,...}` — валидация, аудит, событие `system.settings_changed` |
+| GET | `/audit` | (admin) `actor_id, action, target_type, from, to, cursor` |
+| GET | `/backups` | (admin) Список + статус верификации |
+| POST | `/backups` | (admin) `{kind:"manual"}` → 202 job |
+| POST | `/backups/{id}/verify` | (admin) Проверка checksums → 202 job |
+| POST | `/backups/{id}/restore-plan` | (admin) Dry-run план восстановления; само восстановление — CLI runbook (BACKUP_RESTORE.md §6), не через HTTP |
+| POST | `/system/maintenance/gc` | (admin) → 202 job |
+| POST | `/system/maintenance/integrity-audit` | (admin) → 202 job |
+| POST | `/system/maintenance/reconcile` | (admin) → 202 job |
+
+Внутренние (не через Caddy): `/healthz` (liveness), `/readyz` (readiness: PG+Redis+FS), `/metrics` (Prometheus, только docker-сеть).
+
+## 5. Примеры
+
+### 5.1 Download с Range
+
+```
+GET /api/v1/files/0b9c.../download
+Authorization: Bearer eyJ...
+Range: bytes=1048576-2097151
+If-Range: "9f2c...sha256"
+
+HTTP/1.1 206 Partial Content
+Content-Range: bytes 1048576-2097151/734003200
+Content-Length: 1048576
+Accept-Ranges: bytes
+ETag: "9f2c...sha256"
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="report.pdf"
+```
+
+### 5.2 Отказ Admission
+
+```
+HTTP/1.1 503 Service Unavailable
+Retry-After: 60
+{"error":{"code":"admission_rejected","message":"Очередь OCR перегружена","details":{"family":"ocr","running":1,"limit":1,"psi_mem_full":12.4},"request_id":"..."}}
+```
+
+## 6. WebSocket протокол
+
+Подключение: `wss://<host>/api/v1/ws?ticket=<one-time>`. Ticket одноразовый (30 с); при reconnect клиент получает новый через `/auth/ws-ticket`.
+
+Сообщения сервера:
+
+```json
+{"type":"hello","user_id":"uuid","role":"admin","last_seq":12345,"channels":["jobs","files","notifications","system"]}
+{"type":"event","event":{"id":"uuid","seq":12346,"type":"job.status_changed","schema_version":1,"ts":"...","aggregate":{"type":"job","id":"uuid"},"user_id":"uuid","payload":{"status":"processing","progress":10,"stage":"convert"}}}
+{"type":"pong"}
+{"type":"error","code":"forbidden_channel","message":"..."}
+```
+
+Сообщения клиента:
+
+```json
+{"type":"subscribe","channels":["jobs","files","notifications"]}
+{"type":"catch_up","after_seq":12340}
+{"type":"ping"}
+```
+
+Правила:
+
+- Канал `system` — только admin. Подписка на чужие сущности невозможна (фильтрация по user_id на сервере).
+- Heartbeat: серверный ping каждые 30 с; клиент отвечает pong; отсутствие pong 90 с → закрытие.
+- Доставка at-least-once; клиент дедуплицирует по `event.id`; разрыв `seq` → `catch_up` или REST `/events?after_seq=`.
+- Close codes: 4001 invalid ticket, 4002 expired/used ticket, 4003 forbidden channel, 1001 server shutdown.
+- WS не является источником истины: актуальное состояние сущностей клиент читает REST (TanStack Query), события лишь инвалидируют кэш.
+
+## 7. SSE (резервный транспорт)
+
+`GET /api/v1/events/stream?ticket=<...>&after_seq=<...>`
+
+```
+retry: 3000
+id: 12346
+event: message
+data: {"id":"uuid","seq":12346,"type":"job.status_changed",...}
+```
+
+Тот же конверт, что WS. EventSource не умеет заголовки → ticket в query (одноразовый, короткоживущий; в access-логах Caddy ticket маскируется). Автоматический reconnect с `Last-Event-ID` → сервер догоняет из истории. Клиентская стратегия: WS → (обрыв/недоступен) SSE → polling REST (интервал 10–30 с).
+
+## 8. Таксономия событий
+
+Конверт: `{id, seq, type, schema_version, ts, aggregate:{type,id}, user_id, payload}`.
+
+| type | aggregate | payload (ключевое) | Канал |
+|------|-----------|--------------------|-------|
+| `upload.finished` | file | upload_id, sha256, size | user |
+| `file.created` / `file.quarantined` / `file.ready` / `file.scan_failed` | file | status, scan_status, reason | user |
+| `file.trashed` / `file.restored` / `file.deleted` | file | — | user |
+| `job.created` | job | type, family, priority | user |
+| `job.status_changed` | job | from, to, stage, error? | user |
+| `job.progress` | job | progress, stage | user (throttle ≤1/с) |
+| `job.succeeded` / `job.failed` / `job.cancelled` / `job.retrying` | job | outputs[], quality_verdict, error, attempt | user |
+| `batch.progress` / `batch.completed` | job(parent) | total, done, failed, cancelled | user |
+| `notification.created` | notification | id, type, severity, title | user |
+| `plugin.installed` / `activated` / `disabled` / `updated` / `health_changed` | plugin | name, version, status | admin |
+| `system.resource_alert` / `system.settings_changed` / `system.maintenance` | system | metric, value, threshold / keys | admin |
+| `backup.started` / `completed` / `failed` / `verified` | backup | backup_id, kind, size, error | admin |
+
+Auth-события (login success/fail, lockout, reuse detection) пишутся в audit_log; пользователю уходит только notification при подозрительной активности. `job.progress` троттлинг: не чаще 1/с на задачу (relay coalescing).
+
+## 9. OpenAPI и совместимость
+
+- FastAPI генерирует `/api/v1/openapi.json`; схемы pydantic — источник типов; frontend-клиент генерируется `openapi-typescript` (D-009).
+- Contract-тесты (этап 5+): каждый эндпоинт проверяется на соответствие схеме (status codes, envelope, пагинация, authz-матрица).
+- Аддитивные изменения (новые поля/эндпоинты) — minor; удаление/изменение semantics — только `/api/v2` с периодом сосуществования и заголовком `Sunset` на устаревших маршрутах.
+- Все breaking-изменения контракта требуют ADR в DECISIONS.md.

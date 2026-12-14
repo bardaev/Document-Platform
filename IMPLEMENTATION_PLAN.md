@@ -1,0 +1,320 @@
+# IMPLEMENTATION_PLAN.md — План реализации (23 этапа)
+
+Версия: 1.0 (ЭТАП 0). Принцип Incremental development: строгая последовательность, переход только по критериям приёмки. Последовательность согласована требованием и не меняется исполнителем самостоятельно (отклонение — ADR + подтверждение).
+
+Общие правила:
+
+- Компоненты вводятся инкрементально: полное целевое состояние описано в тематических документах; данный план определяет, на каком этапе какая часть появляется.
+- Каждый этап: тесты вместе с реализацией, обновление документации, запись в CHANGELOG.md, отчёт по форме IMPLEMENTATION REPORT.
+- «Условия блокировки» — нарушения, при которых переход к следующему этапу запрещён до устранения.
+- Этап 0 завершён созданием комплекта документов; переход к этапу 1 — только после подтверждения пользователя.
+
+```mermaid
+graph LR
+    S0[0 Docs] --> S1[1 Repo/Infra] --> S2[2 DB] --> S3[3 Storage] --> S4[4 Uploads]
+    S4 --> S5[5 API/Auth] --> S6[6 Jobs/Celery] --> S7[7 Outbox/Events] --> S8[8 WS/SSE]
+    S8 --> S9[9 Plugin SDK] --> S10[10 Registry] --> S11[11 Router]
+    S11 --> S12[12 LibreOffice] --> S13[13 PDF] --> S14[14 Pandoc] --> S15[15 Images] --> S16[16 OCR] --> S17[17 ONLYOFFICE]
+    S17 --> S18[18 Web UI] --> S19[19 Batch] --> S20[20 Resources/Recovery/Monitoring/Backup/Updates/FileSec]
+    S20 --> S21[21 Testing/Security] --> S22[22 Production]
+```
+
+---
+
+## Этап 0 — Архитектура и документация
+
+- **Цель:** полный согласованный комплект проектной документации; зафиксированные принципы, решения, риски.
+- **Задачи:** изучить требования; проанализировать архитектуру; создать 22 документа; зафиксировать 12 принципов, 23 этапа, ресурсный профиль, статусы, профили качества; описать риски и противоречия; предложить обоснованные решения (ADR).
+- **Зависимости:** нет.
+- **Ожидаемые результаты:** документы PROJECT/ARCHITECTURE/DATABASE/API/PLUGIN_SDK/CONVERSION_ENGINE/STORAGE/TASK_QUEUE/RESOURCE_MANAGEMENT/SECURITY/FILE_SECURITY/QUALITY_ASSURANCE/RECOVERY/BACKUP_RESTORE/UPDATE_MANAGEMENT/FRONTEND/DEPLOYMENT/TESTING/IMPLEMENTATION_PLAN/DECISIONS/CHANGELOG/AGENTS.
+- **Изменяемые компоненты:** только документация (реализация запрещена).
+- **Обязательные тесты:** сквозная проверка согласованности документов (константы, статусы, профили, ссылки, отсутствие противоречий); код не создаётся.
+- **Критерии приёмки:** 8 критериев требования §16 (все документы созданы; согласованы; противоречия объяснены; 12 принципов; 23 этапа с приёмкой; риски; обоснования стека; нет скрытых критических предположений).
+- **Условия блокировки:** отсутствует обязательный документ; нерешённое критическое противоречие; требуется решение пользователя без вопроса.
+
+## Этап 1 — Репозиторий и инфраструктура
+
+- **Цель:** каркас monorepo, образы, compose-окружения, CI-скелет.
+- **Задачи:** структура репозитория (ARCHITECTURE.md §8); backend-каркас FastAPI (health/readyz, config, logging, telemetry-заготовка); worker-образ с пиннингованными инструментами конвертации; frontend-каркас Vite; compose dev/test-profile (internal-сеть, только caddy публикуется); Caddyfile-каркас; secrets-механизм + .env.example; скрипт подготовки каталогов /srv/document-platform; Makefile; CI (lint ruff/eslint, typecheck mypy/tsc, unit-заготовки); .gitignore/AGENTS-соблюдение.
+- **Зависимости:** этап 0 принят.
+- **Ожидаемые результаты:** `compose up` поднимает ядро; CI зелёный; порты изолированы; каталоги созданы с правами.
+- **Изменяемые компоненты:** backend/core, workers-образ, frontend-каркас, deploy/, CI.
+- **Обязательные тесты:** smoke compose (healthz всех сервисов); тест изоляции портов (снаружи только 80/443); линтеры/typecheck в CI.
+- **Критерии приёмки:** сервисы стартуют в правильном порядке; readiness работает; секреты не в git; образы запиннены.
+- **Условия блокировки:** публикуется порт PG/Redis/worker; CI красный; секреты в репозитории.
+
+## Этап 2 — База данных
+
+- **Цель:** полная схема PostgreSQL по DATABASE.md.
+- **Задачи:** SQLAlchemy 2 модели всех таблиц/enums; Alembic initial + политика миграций; роли БД (app_rw/app_migrator/app_ro/backup) и права (audit append-only); settings defaults (ресурсный профиль, retention, security, QA-пороги); bootstrap-admin CLI (Argon2id); seed-проверки каталогов; retention-заготовка.
+- **Зависимости:** этап 1.
+- **Ожидаемые результаты:** схема развёрнута миграциями; роли/права применены; defaults записаны; admin создан идемпотентно.
+- **Изменяемые компоненты:** backend/app/*/models, migrations/, CLI.
+- **Обязательные тесты:** upgrade на чистой БД; upgrade на копии данных; downgrade обратимых; constraint-тесты (unique idempotency/sha256/token_hash, FK RESTRICT, checks); тест прав audit_log.
+- **Критерии приёмки:** схема соответствует DATABASE.md; миграции проверены на копии; один head.
+- **Условия блокировки:** провал миграции на копии данных; расхождение схемы с документом без ADR.
+
+## Этап 3 — Storage Manager
+
+- **Цель:** контент-адресуемое хранилище и жизненный цикл байтов.
+- **Задачи:** objects (SHA256, дедуп, ref_count, seal 0444); потоковая запись/чтение (чанки 8 MiB); promote staging→quarantine→objects; workdir задач; trash/retention-логика; GC mark-and-sweep (grace 7 дней); integrity sweep (FS↔БД); базовая структурная проверка файла (scan job, maintenance) до ready; генерация превью/thumbnails (MuPDF/libvips) в metadata/; очистка сирот staging/work.
+- **Зависимости:** этап 2.
+- **Ожидаемые результаты:** Storage Manager API модуля; файлы проходят quarantine→ready; GC и sweep работают.
+- **Изменяемые компоненты:** storage/, files/ (модели/сервис жизненного цикла), maintenance-задачи.
+- **Обязательные тесты:** unit (ref_count, GC grace, sanitize имён); integration (promote, дедуп, Range-стрим, integrity, trash retention, сироты); тест пикового RAM на файле 1 GiB (не растёт линейно).
+- **Критерии приёмки:** инварианты STORAGE.md §10 выполнены; объекты неизменяемы; результат — новый объект.
+- **Условия блокировки:** перезапись исходника; файл целиком в RAM; удаление данных без основания.
+
+## Этап 4 — Большие загрузки (tus)
+
+- **Цель:** resumable-загрузка больших файлов end-to-end.
+- **Задачи:** tusd-контейнер за Caddy; hooks (pre-create/post-receive/post-finish/post-terminate) → внутренние эндпоинты API с X-Internal-Token; upload_sessions; потоковый SHA256 post-finish; quarantine + scan job + file.ready событие (минимальный outbox — полная система этап 7); expiration 24 ч + cleanup; статус сессии GET /uploads/{id}; базовый admission загрузки (quota, size cap, disk).
+- **Зависимости:** этап 3.
+- **Ожидаемые результаты:** загрузка с паузой/докачкой; файл ready после проверки; сироты чистятся.
+- **Изменяемые компоненты:** deploy (tusd, Caddy route), files/uploads, storage hooks, maintenance.
+- **Обязательные тесты:** integration tus (create/pause/resume/finish/terminate, отказ pre-create, повторный finish идемпотентен); загрузка 1–2 GiB с обрывом соединения; RAM-профиль tusd/API; expiration cleanup.
+- **Критерии приёмки:** докачка после обрыва без потери данных; declared/actual size сверяются; quarantine не отдаётся наружу.
+- **Условия блокировки:** потеря байтов при resume; файл доступен до проверки.
+
+## Этап 5 — REST API и авторизация
+
+- **Цель:** полный API-контракт файлов/папок/auth + безопасность доступа.
+- **Задачи:** Authentication (Argon2id login, JWT access 15 мин, refresh rotation + reuse detection, API keys scopes, ws-ticket issue, sessions, password change, lockout); users admin; files/folders REST (list/get/download Range/preview/thumbnail/patch/trash/restore/purge/rescan); error envelope, request_id, keyset-пагинация, Idempotency-Key middleware; rate limiting (Redis) + заголовки; CORS/CSRF/Origin; security headers Caddy; Audit Manager; OpenAPI + contract-каркас; bootstrap-admin интеграция.
+- **Зависимости:** этап 4.
+- **Ожидаемые результаты:** API_SPECIFICATION.md §4.1–4.5, 4.10 (частично) реализованы; authz-матрица действует.
+- **Изменяемые компоненты:** gateway/, auth/, files/, audit/, deploy/Caddyfile.
+- **Обязательные тесты:** contract всех эндпоинтов; authz-матрица + IDOR-негативы; refresh rotation/reuse (включая параллельный); lockout/rate-limit; Range/206/416/ETag/If-Range; CORS/CSRF/headers; аудит-покрытие; pip-audit/npm audit.
+- **Критерии приёмки:** контракт соответствует спецификации; security-чеклист auth закрыт; OpenAPI генерируется.
+- **Условия блокировки:** IDOR/обход scope; reuse detection не работает; секреты в логах.
+
+## Этап 6 — Job Manager и Celery
+
+- **Цель:** жизненный цикл задач в фоне с надёжностью.
+- **Задачи:** Job Manager (create/get/list/cancel/retry, state machine, атомарные переходы); leases + heartbeat + job_attempts; Celery app, очереди по семействам, worker-контейнеры со статическими Docker-лимитами; минимальный dispatch-relay outbox `job.dispatch` (полная Event System — этап 7); retries/backoff/классы ошибок; cooperative cancel; базовый admission (disk/size/static concurrency); test-echo конвертер (фикстура для проверки конвейера, не production-плагин); workdir lifecycle.
+- **Зависимости:** этап 5.
+- **Ожидаемые результаты:** задача проходит queued→…→succeeded/failed/cancelled/retrying; восстановление по lease.
+- **Изменяемые компоненты:** jobs/, workers/, resources/ (статические лимиты), storage workdir.
+- **Обязательные тесты:** state machine unit (все переходы + запретные); integration (lease expiry → sweep → retry; дубль доставки → no-op; cancel queued/processing; retry backoff; зомби-lease не пишет результат); таймауты/kill группы; RAM/процесс-лимиты sandbox-заготовки.
+- **Критерии приёмки:** статусы/переходы соответствуют TASK_QUEUE.md; задача+outbox одна транзакция; конвертация не в HTTP.
+- **Условия блокировки:** потеря/дубль состояния задачи; send_task до коммита; Redis как истина.
+
+## Этап 7 — Outbox и Event System
+
+- **Цель:** полная событийная система на PostgreSQL.
+- **Задачи:** Event Manager (events taxonomy, конверт, seq); relay (advisory lock, батч, SKIP LOCKED, at-least-once, published_at); Redis pub/sub каналы user/admin; Notification Manager (потребители событий, preferences); троттлинг job.progress; retention events (365д→архив); события файлов/задач/плагинов/системы подключены; dispatch-relay этапа 6 обобщён.
+- **Зависимости:** этап 6.
+- **Ожидаемые результаты:** события персистентны и доставляются; уведомления создаются из событий.
+- **Изменяемые компоненты:** events/, notifications/, jobs/files emit-интеграция.
+- **Обязательные тесты:** transactional outbox (откат → нет события); crash relay до/после публикации → без потерь/с дедупом; порядок per-aggregate; throttling; retention; notification-потребители идемпотентны.
+- **Критерии приёмки:** событие+сущность одна транзакция; потеря Redis не теряет события (PG).
+- **Условия блокировки:** событие потеряно при живом PG; публикация до коммита.
+
+## Этап 8 — WebSocket и SSE
+
+- **Цель:** realtime-доставка с резервированием.
+- **Задачи:** WS gateway (ticket redeem одноразовый, hello, subscribe-каналы, права, heartbeat ping/pong, close codes); SSE endpoint (ticket, after_seq, Last-Event-ID); fanout из Redis; catch-up через REST /events; клиентская стратегия WS→SSE→polling (спецификация + тестовый клиент); маскирование ticket в логах; переподписка при потере Redis.
+- **Зависимости:** этап 7.
+- **Ожидаемые результаты:** живой поток событий в обоих транспортах; догоняние без потерь.
+- **Изменяемые компоненты:** events/gateway, auth tickets, deploy (Caddy WS/SSE таймауты).
+- **Обязательные тесты:** ticket reuse/expired → отказ; channel-права (user не получает чужие/system); fanout нескольким клиентам; gap seq → catch-up; SSE reconnect Last-Event-ID; Redis outage → восстановление доставки; heartbeat timeout.
+- **Критерии приёмки:** WS основной, SSE резервный, REST истина; дедуп по id работает.
+- **Условия блокировки:** утечка событий другому пользователю; ticket многоразовый.
+
+## Этап 9 — Plugin SDK
+
+- **Цель:** контракт и изолированное исполнение плагинов.
+- **Задачи:** пакет document_platform_sdk (ConverterPlugin/Context/Result, ошибки, манифест JSON-схема); host-runner (файловый протокол context/result/control/progress); sandbox (fs-jail workdir, rlimits AS/CPU/NPROC/FSIZE/CORE, таймауты soft/hard, kill группы, no-network, отдельный uid при возможности, cgroup delegation при доступности); валидация путей; test harness; тестовый плагин-пример.
+- **Зависимости:** этап 8 (события для progress), этап 6 (задачи).
+- **Ожидаемые результаты:** SDK v1 контракт; плагины исполняются изолированно.
+- **Изменяемые компоненты:** sdk/, workers/sandbox runner.
+- **Обязательные тесты:** sandbox-побег (выход за workdir, сеть, чтение чужих каталогов) блокируется; timeout/kill; crash → класс ошибки; cancel cooperative; rlimits срабатывают; harness запускает пример; протокол result-схема.
+- **Критерии приёмки:** PLUGIN_SDK.md контракт реализован; код плагина не в API/Worker-процессе.
+- **Условия блокировки:** успешный побег из sandbox; исполнение в процессе API.
+
+## Этап 10 — Plugin Registry
+
+- **Цель:** управление плагинами и capabilities.
+- **Задачи:** plugins/plugin_versions сервисы; install (SHA256 verify, манифест-валидация, security checklist, без исполнения кода); activate (canary в sandbox); disable; uninstall (только disabled); staged update + rollback версии; capabilities-агрегация; health-мониторинг; admin API /plugins; события/аудит; quarantined при crash.
+- **Зависимости:** этап 9.
+- **Ожидаемые результаты:** реестр управляет жизненным циклом; матрица capabilities доступна Router.
+- **Изменяемые компоненты:** plugins/, gateway admin-роуты, events.
+- **Обязательные тесты:** lifecycle integration (install→activate→disable→update→rollback→uninstall); checksum mismatch отказ; canary fail → не активируется; quarantined при crash; права admin; аудит.
+- **Критерии приёмки:** непроверенный код не исполняется; активация только после canary; rollback одной транзакцией.
+- **Условия блокировки:** активация без verify/canary; исполнение при установке.
+
+## Этап 11 — Conversion Router
+
+- **Цель:** маршрутизация конвертаций по capabilities.
+- **Задачи:** resolve (сигнатура входа, алиасы, граф capabilities, многошаговые маршруты ≤3, политика выбора engine/health/стоимость); ConversionPlan + resource estimate; профильные параметры от QA; /converters endpoint (verified_pairs пусто до golden); 422 unsupported_conversion + available_targets; интеграция с Job Manager create.
+- **Зависимости:** этап 10.
+- **Ожидаемые результаты:** задачи создаются с валидным планом; неподдерживаемые пары отклоняются.
+- **Изменяемые компоненты:** conversion/, quality/profile_params, jobs create.
+- **Обязательные тесты:** routing unit (матрица, multi-step md→html→pdf, выбор движка, inactive/quarantined не выбираются, unverified не доступны); contract /converters; admission-интеграция.
+- **Критерии приёмки:** Router не содержит format-specific логики (только граф); план соответствует CONVERSION_ENGINE.md.
+- **Условия блокировки:** маршрут на неактивный/непроверенный плагин; конвертация в API.
+
+## Этап 12 — LibreOffice
+
+- **Цель:** office-конвертер с подтверждённым качеством.
+- **Задачи:** плагин office-libreoffice (soffice headless, уникальный профиль, filter-опции профилей); шрифты в образе (DejaVu/Liberation/Noto); macro security high; QA-интеграция (structural/mime/pages/fonts/visual_regression SSIM); golden-корпус office-пар; verified_pairs обновление; таймауты/kill; предупреждения подстановки шрифтов.
+- **Зависимости:** этап 11.
+- **Ожидаемые результаты:** office-пары из матрицы verified; Quality Report с visual-метриками.
+- **Изменяемые компоненты:** plugins/office-libreoffice, worker-office образ, quality, golden corpus.
+- **Обязательные тесты:** golden office (docx/doc/odt/rtf/xlsx/pptx→pdf, editable-пары); визуальная регрессия в допусках; chaos (зависание → timeout, OOM → transient); подстановка шрифтов → warn; большие xlsx/pptx в лимитах.
+- **Критерии приёмки:** заявленные пары verified; QA pass/warn по порогам; исходники неизменны.
+- **Условия блокировки:** golden-провал; заявлена пара без тестов; деградация за допуски.
+
+## Этап 13 — PDF
+
+- **Цель:** PDF-операции и конвертации.
+- **Задачи:** плагин pdf-core (qpdf linearize/compress/split/merge/rotate/encrypt/decrypt/check; Poppler pdfinfo/pdffonts/pdftotext; MuPDF draw/clean); pdf→png/jpeg/tiff/txt; pdf→pdfa-2b конвейер (Ghostscript через OCRmyPDF); veraPDF optional (решение Q-004: без него pdfa_unverified → максимум warn); golden-корпус; QA structural/pages/fonts.
+- **Зависимости:** этап 12 (общий QA-конвейер).
+- **Ожидаемые результаты:** pdf-пары verified; операции работают на больших файлах потоково.
+- **Изменяемые компоненты:** plugins/pdf-core, worker-pdf, quality, golden.
+- **Обязательные тесты:** golden pdf-пары/операции; битый/зашифрованный вход → validation; pdf 1–2 GiB (RAM-профиль); pdfa без veraPDF → warn unverified; split/merge page-count.
+- **Критерии приёмки:** матрица pdf verified; «PDF/A валиден» не заявляется без veraPDF.
+- **Условия блокировки:** golden-провал; ложное заявление PDF/A-валидации.
+
+## Этап 14 — Pandoc
+
+- **Цель:** текст/разметка-конвертер.
+- **Задачи:** плагин pandoc-text (md/rst/html/txt/latex/epub/docx пары); multi-step text→html→pdf через LibreOffice; sandbox без сети; golden-корпус; QA structural/mime/text_layer.
+- **Зависимости:** этап 13.
+- **Ожидаемые результаты:** text-пары verified; pdf-маршрут через конвейер работает.
+- **Изменяемые компоненты:** plugins/pandoc-text, worker-text, router multi-step, golden.
+- **Обязательные тесты:** golden text-пары (кириллица, таблицы, списки, изображения в md); multi-step план; сетевые попытки блокируются; большие epub в лимитах.
+- **Критерии приёмки:** матрица text verified; direct-pdf Pandoc не заявляется.
+- **Условия блокировки:** golden-провал; сеть из sandbox.
+
+## Этап 15 — Images
+
+- **Цель:** image-конвертер и оптимизация.
+- **Задачи:** плагин image-core (libvips основной, ImageMagick fallback/compare); пары jpeg/png/webp/tiff/gif/bmp + resize/rotate/optimize; SVG sanitization → растеризация; pixel-bomb защита (лимит пикселей до декодирования); профили (lossless/Q95/WebP80/resize cap); golden; QA structural/mime/size_sanity.
+- **Зависимости:** этап 14.
+- **Ожидаемые результаты:** image-пары verified; бомбы блокируются.
+- **Изменяемые компоненты:** plugins/image-core, worker-image, file_security (svg/pixel), golden.
+- **Обязательные тесты:** golden image-пары; SVG script/XXE → sanitize/block; pixel-bomb 100MP+ → block; анимационный gif кадров >1000 → suspicious; EXIF/метаданные по профилю; RAM-профиль больших tiff.
+- **Критерии приёмки:** матрица image verified; бомбы не проходят.
+- **Условия блокировки:** golden-провал; декодирование бомбы до проверки.
+
+## Этап 16 — OCR
+
+- **Цель:** распознавание и searchable PDF.
+- **Задачи:** плагин ocr-core (OCRmyPDF: deskew/rotate/skip-text/optimize/output-type pdfa-2b; Tesseract rus+eng, TSV confidence); image→pdf/txt; pdf→txt при отсутствии слоя; QA ocr_confidence пороги; archival pdfa + veraPDF optional; golden скан-корпус; таймауты 1800/3600, --jobs ≤2.
+- **Зависимости:** этап 15.
+- **Ожидаемые результаты:** ocr-пары verified; confidence в отчётах.
+- **Изменяемые компоненты:** plugins/ocr-core, worker-ocr, quality, golden.
+- **Обязательные тесты:** golden ocr (сканы 1/100+ страниц, кириллица+английский, плохое качество → warn/fail по confidence); pdfa archival; пустой слой → fail; timeout длинной задачи → transient; RAM 6GB лимит.
+- **Критерии приёмки:** матрица ocr verified; PDF/A-статус честный (veraPDF/unverified).
+- **Условия блокировки:** golden-провал; обещание точности без тестов.
+
+## Этап 17 — ONLYOFFICE Adapter (необязательный)
+
+- **Цель:** альтернативный office-движок как optional-адаптер.
+- **Задачи:** onlyoffice-контейнер (compose optional profile); плагин-адаптер conversion API (внутренняя сеть — единственное network-исключение sandbox, семафор 1); health-check + fallback на LibreOffice; options.engine выбор; лицензионная заметка AGPL/CE-лимиты (Q-003: активация только после подтверждения пользователя); golden-сравнение subset пар.
+- **Зависимости:** этап 16.
+- **Ожидаемые результаты:** адаптер работает при включении; по умолчанию выключен.
+- **Изменяемые компоненты:** plugins/office-onlyoffice, deploy optional, router policy, golden.
+- **Обязательные тесты:** adapter integration (optional profile up); недоступность → fallback; семафор/лимит соединений; network-исключение только к documentserver; golden subset.
+- **Критерии приёмки:** адаптер не включён по умолчанию; fallback прозрачен; лицензия подтверждена перед активацией.
+- **Условия блокировки:** активация без подтверждения лицензии; сеть наружу из sandbox.
+
+## Этап 18 — Material Design Web Interface
+
+- **Цель:** полный веб-интерфейс по FRONTEND.md.
+- **Задачи:** дизайн-система (токены MD3 light/dark, типографика, отступы, shape/elevation, motion); UI-kit (Drawer, TopAppBar, Cards, DataTable, Dialogs, Snackbar, Forms, StatusChip, EmptyState, ErrorBoundary); 9 страниц; realtime-менеджер (WS→SSE→polling, дедуп, catch-up); tus-js-client загрузка с resume; openapi-codegen клиент; auth-flow (in-memory access, silent refresh); i18n ru; a11y (фокус, aria, контраст, reduced-motion); иконки Rounded.
+- **Зависимости:** этап 17 (все backend-возможности до batch UI; batch-виды включаются на этапе 19).
+- **Ожидаемые результаты:** все страницы работают на единой дизайн-системе; E2E-потоки зелёные.
+- **Изменяемые компоненты:** frontend/ полностью.
+- **Обязательные тесты:** Vitest (UI-kit, hooks, stores, contrast); Playwright E2E (login, upload+resume, convert, cancel/retry, trash/restore, preview, theme, notifications, settings, catalog admin, system live); axe-core 0 critical на 9 страницах light/dark; визуальные снапшоты; codegen-sync.
+- **Критерии приёмки:** FRONTEND.md реализован полностью (все разделы §1–3); нет бизнес-логики домена на клиенте; бюджет initial JS соблюдён.
+- **Условия блокировки:** critical a11y-нарушения; сломанный критический поток; хардкод токенов/иконок не-Rounded.
+
+## Этап 19 — Batch Processing
+
+- **Цель:** пакетная обработка parent/child.
+- **Задачи:** POST /batches (items, policy continue/fail_fast, Idempotency-Key per item); parent-агрегация транзакционно; batch.progress/completed события; cancel-all; справедливость dispatch (пакет не монополизирует очередь); лимит 100 items; UI batch-виды включены (Task Manager tree, Converter batch).
+- **Зависимости:** этап 18.
+- **Ожидаемые результаты:** batch semantics по TASK_QUEUE.md §8; UI отражает дерево и сводку.
+- **Изменяемые компоненты:** jobs/batch, scheduler fairness, frontend batch-виды.
+- **Обязательные тесты:** integration (continue/fail_fast, агрегация всех комбинаций, cancel-all, partial success → warn); 100 items нагрузка; fairness с одиночными задачами; UI e2e batch.
+- **Критерии приёмки:** статус parent детерминирован из детей; новые статусы не вводятся.
+- **Условия блокировки:** неверная агрегация; монополизация очереди.
+
+## Этап 20 — Resource Manager, Recovery, Monitoring, Backup, Updates, File Security
+
+- **Цель:** полная эксплуатационная зрелость (крупный этап; допускается внутренняя декомпозиция 20a–20f без изменения нумерации).
+- **Задачи:**
+  - 20a Resources: PSI/cgroup sampling 5с, resource_samples/hourly, динамический Scheduler (effective concurrency, паузы, гистерезис), полный Admission, isolation_mode detection, settings-профили, alerts.
+  - 20b Recovery: lease/dispatch/retry sweeps, startup reconciliation, Redis rebuild, orphan cleanup, integrity_audit полный, emergency disk-режим.
+  - 20c Monitoring: OTel traces/metrics/logs, /metrics Prometheus, system overview/resources API + history, структурные логи request_id/job_id, alert-доставка.
+  - 20d Backup: daily dump + weekly basebackup + WAL archive + objects rsync/hardlink + manifest + verify + retention + monthly drill + manual/pre_update + file-level restore.
+  - 20e Updates: check/plan/apply flow, maintenance mode, health-gates, expand/contract discipline, rollback, plugin staged update интеграция.
+  - 20f File Security: полный конвейер (сигнатуры, zip/pixel-bombs, PDF/Office/SVG активный контент, defusedxml), ClamAV optional (off/on/required), quarantine-политики, sanitization, rescan/release admin.
+- **Зависимости:** этап 19.
+- **Ожидаемые результаты:** все эксплуатационные подсистемы работают; данные защищены и восстановимы.
+- **Изменяемые компоненты:** resources/, recovery/, monitoring/, backup/, updates/, file_security/, deploy.
+- **Обязательные тесты:** integration каждой подсистемы; backup→verify→scratch restore drill; chaos subset (worker crash, Redis outage, disk full); sandbox/security-бомбы; update/rollback flow; PSI-регулирование табличные сценарии; retention.
+- **Критерии приёмки:** restore drill успешен; emergency-режимы срабатывают; бэкап verified; обновление/откат по runbook; карантин-политики действуют.
+- **Условия блокировки:** провал drill; потеря данных в chaos; бэкап без верификации считается валидным; автообновление production.
+
+## Этап 21 — Тестирование и безопасность
+
+- **Цель:** консолидация качества, нагрузки и безопасности; подтверждение профиля.
+- **Задачи:** полный golden-регресс всех семейств; locust-сценарии (mixed/peaks/big files/batch/stability/upload storm) и подтверждение/корректировка ресурсного профиля (ADR); полный chaos-suite RECOVERY.md §9; security-чеклист SECURITY.md §19 + FILE_SECURITY §10; e2e full + axe + visual; pip-audit/npm audit (+trivy optional); повторный restore drill; тесты миграций на копии production-данных; документация/CHANGELOG актуализация.
+- **Зависимости:** этап 20.
+- **Ожидаемые результаты:** все gates зелёные; профиль подтверждён измерениями; уязвимости закрыты.
+- **Изменяемые компоненты:** tests/ (load, chaos, security), settings (уточнённый профиль), документация.
+- **Обязательные тесты:** весь перечень TESTING.md §5–11; критерии подтверждения профиля RESOURCE_MANAGEMENT.md §11.
+- **Критерии приёмки:** 0 OOM при базовой concurrency; p95 в timeout; PSI в порогах; 0 critical уязвимостей/a11y; chaos без потери данных; drill успешен.
+- **Условия блокировки:** критическая уязвимость; потеря данных в любом сценарии; профиль не подтверждён и не скорректирован ADR; flaky-тесты скрыты.
+
+## Этап 22 — Production Deployment
+
+- **Цель:** production-развёртывание на Personal Server.
+- **Задачи:** production compose с digest-пиннингом; hardening (non-root, read-only, cap_drop, no-new-privileges, firewall/DOCKER-USER); TLS-режим (public/lan/vpn) + доверие CA; секреты сгенерированы/ротированы; миграции на production-БД; bootstrap-admin + смена пароля; первый production backup + verify + drill; smoke-чеклист DEPLOYMENT.md §9; alert-доставка проверена; операторские runbook переданы; релизный тег + CHANGELOG; план отката готов.
+- **Зависимости:** этап 21 принят.
+- **Ожидаемые результаты:** платформа работает в production; доступ LAN/VPN/интернет через Caddy; восстановление отрепетировано.
+- **Изменяемые компоненты:** deploy/ production-конфигурация, операционная документация (runbook), CHANGELOG.
+- **Обязательные тесты:** production smoke-чеклист; внешний порт-скан; TLS-проверка всех режимов; canary-конвертация; backup+drill на production-данных (scratch); rollback-репетиция.
+- **Критерии приёмки:** hardening-чеклист DEPLOYMENT.md §10 закрыт; smoke зелёный; RPO/RTO подтверждены; секреты ротированы; документация актуальна.
+- **Условия блокировки:** открытый порт внутреннего сервиса; hardening-пункт не закрыт; drill не выполнен; latest-образы.
+
+---
+
+## Сводная таблица зависимостей и результатов
+
+| Этап | Ключевой результат | Зависит от |
+|------|--------------------|------------|
+| 0 | 22 документа, ADR, риски | — |
+| 1 | каркас + compose + CI | 0 |
+| 2 | схема БД + миграции | 1 |
+| 3 | Storage Manager | 2 |
+| 4 | tus-загрузки | 3 |
+| 5 | REST + auth + security | 4 |
+| 6 | Job Manager + Celery | 5 |
+| 7 | Outbox + события + уведомления | 6 |
+| 8 | WS + SSE | 7 |
+| 9 | Plugin SDK + sandbox | 6, 8 |
+| 10 | Plugin Registry | 9 |
+| 11 | Conversion Router | 10 |
+| 12 | LibreOffice verified | 11 |
+| 13 | PDF verified | 12 |
+| 14 | Pandoc verified | 13 |
+| 15 | Images verified | 14 |
+| 16 | OCR verified | 15 |
+| 17 | ONLYOFFICE optional | 16 |
+| 18 | Web UI MD3 | 17 |
+| 19 | Batch | 18 |
+| 20 | Resources/Recovery/Monitoring/Backup/Updates/FileSecurity | 19 |
+| 21 | тесты/нагрузка/безопасность | 20 |
+| 22 | production | 21 |
+
+## Правила перехода между этапами
+
+1. Все обязательные тесты этапа зелёные; coverage-gates соблюдены.
+2. Критерии приёмки выполнены и зафиксированы в отчёте этапа.
+3. Документация обновлена (расхождения — ADR); CHANGELOG дополнен.
+4. Условия блокировки отсутствуют.
+5. Отклонение от плана/требований — только через DECISIONS.md «предложено» + подтверждение пользователя.
+6. Пропуск этапов запрещён; параллельная работа внутри этапа допустима, если зависимости соблюдены.

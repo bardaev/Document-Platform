@@ -1,0 +1,124 @@
+# STORAGE.md — Файловое хранилище
+
+Версия: 1.0 (ЭТАП 0). Принцип Storage-first: полноценная работа с большими файлами; ничего не загружается целиком в RAM; исходники неизменяемы.
+
+---
+
+## 1. Корневой каталог и структура
+
+Корень: `/srv/document-platform/` (bind-mount в контейнеры; владелец — сервисный uid/gid, права 0750 на каталоги).
+
+```
+/srv/document-platform/
+├── staging/uploads/     # tusd: незавершённые и завершённые до проверки загрузки
+├── objects/             # контент-адресуемые объекты: ab/cd/<sha256> (неизменяемые, 0444)
+├── quarantine/          # файлы на проверке / заблокированные (карантин)
+├── trash/               # удалённые в корзину файлы до purge (retention 30 дней)
+├── metadata/            # производные артефакты: previews/, thumbnails/, ocr/ (регенерируемые)
+├── work/                # временные каталоги задач: work/<job_id>/ (input links, output, tmp)
+├── backups/             # daily/weekly/monthly/, wal/, manifest-ы
+└── logs/                # JSON-логи сервисов (ротация), вне контейнеров
+```
+
+Решение D-019: `metadata/` — только **регенерируемые** производные артефакты (превью, thumbnails, OCR-кэш). Источник истины метаданных — PostgreSQL; потеря `metadata/` не теряет данные и восстанавливается фоновыми задачами.
+
+Права и монтирование:
+
+| Каталог | api | tusd | workers | Примечание |
+|---------|-----|------|---------|------------|
+| staging/uploads | ro (hooks читают для promote) | rw | — | tusd data-dir |
+| objects | ro | — | ro (вход) + rw только через Storage Manager promote | файлы 0444, каталоги 0555 после seal |
+| quarantine | rw | — | rw (scan) | изолирован от objects |
+| trash | rw | — | — | retention purge |
+| metadata | rw | — | rw (генерация) | регенерируемо |
+| work | — | — | rw (свой job dir) | sandbox плагина видит только свой workdir |
+| backups | ro | — | rw (backup worker) | wal — пишет postgres |
+| logs | rw | rw | rw | ротация logrotate/встроенная |
+
+## 2. Модель объектов
+
+- **Content-addressed**: объект = байты с именем SHA256. Путь: `objects/<sha[0:2]>/<sha[2:4]>/<sha256>` (2 уровня шардирования, ~65k каталогов максимум на уровень).
+- **Дедупликация**: при promote вычисляется потоковый SHA256; если объект существует — переиспользуется, `ref_count++` (транзакционно). Запись `files` создаётся независимо (разные имена/владельцы — один объект).
+- **Неизменяемость**: объект никогда не перезаписывается. Результаты конвертации — новые объекты. Повторная запись того же SHA256 — no-op (идемпотентно).
+- **ref_count**: увеличивается при создании файла-ссылки, уменьшается при purge. GC удаляет объект при `ref_count=0` и возрасте > grace 7 дней (защита от гонок с незавершёнными транзакциями).
+- **Проверка целостности**: периодический integrity_audit сверяет SHA256 на диске с БД (sampling + полный sweep по расписанию), `objects.verified_at`.
+
+## 3. Загрузка: tus protocol
+
+tusd 2 (протокол tus 1.0.0) — sidecar за Caddy (`/files/tus/`). Extensions: `creation`, `termination`, `expiration`. Max size: 5 GiB (конфигурируемо).
+
+Поток (детали API — API_SPECIFICATION.md §4.5):
+
+1. **pre-create hook → API**: аутентификация (Bearer/ApiKey), Admission Controller (квота пользователя, disk free, per-family size cap), создание `upload_sessions`. Отказ → 4xx клиенту до приёма байтов.
+2. **PATCH чанками**: клиент шлёт чанки (рекомендация UI: 8–32 MiB), tusd пишет в `staging/uploads/<id>`; докачка после обрыва через HEAD + offset. Память tusd ограничена (буферы чанков), контейнерный лимит 512 MiB.
+3. **post-finish hook → API**:
+   - потоковый SHA256 файла (чанки 8 MiB, `hashlib`);
+   - перемещение staging → `quarantine/<sha256>` (rename в пределах одной ФС — атомарно);
+   - транзакция: `files(status=quarantined, scan_status=pending)` + outbox `file.scan`;
+   - relay диспетчеризует scan-задачу (worker-maintenance).
+4. **Сканирование** (FILE_SECURITY.md): clean → promote quarantine → objects (`ref_count++`, seal 0444), `files.status=ready`, outbox `file.ready`; infected/suspicious → остаётся в quarantine, `scan_status`, уведомление, политика block/warn.
+5. **expiration**: сессии старше 24 ч — tusd expiration + Recovery orphan_cleanup удаляет staging-файлы.
+
+Гарантии: байты сначала на диск (fsync по политике tusd), метаданные — после; сироты staging не считаются файлами и чистятся sweep-ом. Повторный post-finish идемпотентен (по upload_id).
+
+## 4. Выдача: потоковая, HTTP Range
+
+- `GET /files/{id}/download`: авторизация → `Storage Manager.open_range` → StreamingResponse чанками 8 MiB. Файл целиком в RAM не читается.
+- Range: один диапазон `bytes=start-end`; 206 + `Content-Range`; невалидный диапазон → 416; `Accept-Ranges: bytes`; ETag = SHA256; `If-None-Match` → 304; `If-Range` защищает от смены объекта.
+- `Content-Disposition: attachment; filename*=UTF-8''<sanitized>`; MIME — определённый по сигнатуре (не по расширению).
+- Превью: `metadata/previews/<sha>/page-0001.webp` (MuPDF render → libvips), thumbnails 320px; генерируются maintenance-задачей по `file.ready`; при отсутствии — 404 + UI fallback; регенерация по запросу.
+- Большие файлы: sendfile-оптимизация где возможно; backpressure через async-стрим; лимит одновременных отдач на пользователя (admission) для защиты диска/сети.
+
+## 5. Work-каталоги задач
+
+- `work/<job_id>/` создаётся Storage Manager при старте задачи: `input/` (hardlink или read-only bind на объекты; для форматов, требующих запись рядом — копия), `output/`, `tmp/`.
+- Sandbox плагина видит **только** свой workdir (fs-jail), без сети, с rlimits (RESOURCE_MANAGEMENT.md §6).
+- Результаты: Worker → `Storage Manager.promote(work/<job_id>/output/*)` → новые объекты + `files(source=conversion, origin_job_id)` + `job_outputs` (одна транзакция с финальным статусом).
+- Cleanup: workdir удаляется после завершения задачи (успех/ошибка/отмена); осиротевшие (>24 ч, задача терминальна) — sweep. Входные объекты не трогаются никогда.
+
+## 6. Корзина и retention
+
+- `trash`: файл получает `status=trashed, trashed_at`; байты остаются в objects (объект может быть общим — дедуп!). Физически в `trash/` перемещаются только уникальные не-дедуплицированные артефакты при необходимости; основная модель — логическая корзина в БД + retention.
+- Retention 30 дней (settings): purge → `ref_count--`, `files.status=deleted`; GC удаляет объекты с `ref_count=0` после grace 7 дней.
+- Восстановление из корзины: `status=ready`, объект жив (если ещё не GC — иначе 410 gone).
+- Quarantine retention: infected/suspicious хранятся 30 дней для разбора, затем purge по политике (аудит + событие); clean-файлы не задерживаются.
+- Любое удаление пользовательских данных — только явное действие или согласованная retention-политика, с аудитом (AGENTS.md).
+
+## 7. GC и очистка временных данных
+
+GC (maintenance-задача, ежедневно + по запросу):
+
+1. **Mark**: собрать все `files.object_id` со статусами != deleted, активные `job_inputs/outputs`, quarantine-ссылки.
+2. **Sweep**: объекты с `ref_count=0` и `created_at < now()-7d` → удалить файл + строку (транзакция: сначала строка, потом файл; сирота-файл без строки допустима и подберётся следующим проходом).
+3. **Staging**: upload_sessions expired → удалить файлы staging.
+4. **Work**: осиротевшие workdir терминальных задач > 24 ч.
+5. **Metadata**: превью/OCR-кэш для удалённых объектов; общий лимит размера metadata/ (LRU-очистка при превышении, регенерируемо).
+6. Отчёт GC: удалено объектов/байт, ошибки → событие `system.maintenance` + аудит.
+
+Периодическая сверка FS ↔ БД (integrity_audit): файлы без строк, строки без файлов, mismatch SHA256, ref_count drift → отчёт + авто-исправление только для безопасных случаев (сироты staging/work), расхождения пользовательских данных — alert админу, без автоудаления.
+
+## 8. Ёмкость и файловая система
+
+- Рекомендация: ext4 или XFS на отдельном томе/каталоге; reflink (XFS/btrfs) полезен для копий в work, но не обязателен.
+- Одна ФС для staging/quarantine/objects/trash/work — чтобы rename был атомарным и без копий между томами. Если тома разные — promote делает copy+verify+rename (медленнее, документировано).
+- Disk admission: свободно ≥ max(20 GiB, 10% тома) для приёма загрузок/задач; < 5% — emergency: пауза dispatch, alert, запрет новых загрузок (RESOURCE_MANAGEMENT.md §9).
+- Оценка места: объекты дедуплицированы; work требует до 2× размера входа на задачу; бэкапы — отдельный том/квота рекомендованы.
+- Квота пользователя: settings `quota.user_bytes` (по умолчанию безлимит для Personal Server, но поле и проверка есть).
+
+## 9. Восстановление хранилища
+
+- Потеря `metadata/` — регенерация (превью/OCR) фоновыми задачами.
+- Потеря `work/`, `staging/` — безопасно: задачи перезапускаются (leases), загрузки докачиваются/истекают.
+- Повреждение объекта (SHA256 mismatch) — alert, файл помечается `scan_status=error`, восстановление из бэкапа (BACKUP_RESTORE.md §7 file-level restore).
+- Потеря `objects/` — полное восстановление из бэкапа + WAL для БД; порядок и проверка — RECOVERY.md §8.
+- Бэкап objects: rsync/hardlink snapshot (объекты неизменяемы ⇒ инкрементальный бэкап безопасен без блокировок).
+
+## 10. Инварианты (чеклист реализации)
+
+1. Никаких файлов в PostgreSQL; в БД только метаданные/ссылки.
+2. Никакого чтения большого файла целиком в RAM (стримы 8 MiB; лимиты sandbox).
+3. Исходный объект неизменяем; результат — новый объект.
+4. SHA256 вычисляется потоково и проверяется при promote и при integrity sweep.
+5. Метаданные меняются только транзакционно с событиями (outbox).
+6. Удаление — только явное/retention, с аудитом; GC не трогает объекты с ref_count>0.
+7. Sandbox плагина не имеет доступа к objects/quarantine/backups — только свой workdir.

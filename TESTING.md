@@ -1,0 +1,136 @@
+# TESTING.md — Стратегия тестирования
+
+Версия: 1.0 (ЭТАП 0). Принципы: Quality-first, Reliability-first. Тесты добавляются вместе с реализацией (AGENTS.md); поддержка форматов не заявляется без golden-тестов.
+
+---
+
+## 1. Пирамида и инструменты
+
+| Уровень | Инструменты | Что покрывает |
+|---------|-------------|---------------|
+| Unit (backend) | pytest | сервисы модулей, state machine, admission/scheduler-логика, QA-пороги, сигнатуры, утилиты |
+| Unit (frontend) | Vitest + Testing Library + MSW (dev) | компоненты, hooks, stores, error mapping, токены/контраст |
+| Integration | pytest + compose test-profile (реальные PostgreSQL/Redis/FS) | транзакции+outbox, tus hooks, leases, relay, API+БД, worker sandbox |
+| Contract | pytest по OpenAPI | схема ответов, error envelope, пагинация, authz-матрица, IDOR-негативы |
+| Golden | pytest + корпус фикстур | каждая заявленная пара конвертации, QA-метрики, регрессия качества |
+| E2E | Playwright (+ @axe-core/playwright) | критические пользовательские потоки, a11y, визуальные снапшоты |
+| Load | locust (dev, D-025) | ресурсный профиль, очереди, большие файлы, стабильность |
+| Security | pytest + скрипты + pip-audit/npm audit | чеклист SECURITY.md §19, sandbox-нарушения, бомбы |
+| Chaos/Recovery | pytest + compose-сценарии | RECOVERY.md §9 |
+
+Инфраструктурные дополнения dev-цепочки (ruff, mypy, pip-audit, npm audit, locust, msw, axe) обоснованы в DECISIONS.md D-025; новых обязательных runtime-технологий не вводится.
+
+## 2. Окружения
+
+- **test-profile compose** (D-037): отдельные контейнеры postgres/redis/api/workers с тестовыми лимитами, tmp-том `/tmp/dp-test-storage`; без testcontainers — единый compose-механизм с production (меньше расхождений).
+- Фикстуры: фабрики пользователей/файлов/задач; очистка транзакциями/усечением таблиц между тестами; FS-изолированный корень на тест-сессию.
+- CI-сервисы: те же образы, что production (пиннинг); переменные — тестовые секреты.
+- Локальный запуск: `make test` (unit), `make test-integration` (compose up test-profile), `make test-e2e`, `make test-load`.
+
+## 3. Unit-тесты (правила)
+
+- Каждый модуль: публичный интерфейс покрыт; внешние зависимости — моки/фейки (FS — tmp_path, БД — in-memory fake или test-PG для репозиториев).
+- Обязательные наборы: state machine задач (все переходы + запретные), идемпотентность создания, backoff/классы ошибок, admission-решения, scheduler-регулирование (PSI-сценарии таблично), QA verdict-логика, сигнатуры MIME, sanitize имён, retention/GC-логика, refresh rotation/reuse, rate-limit/lockout.
+- Покрытие (line): ядро (jobs, storage, events, auth, resources, file_security, quality) ≥ 85%; backend суммарно ≥ 80%; frontend shared/ui ≥ 80%. Gate в CI.
+- Тесты детерминированы: время/uuid/random — инжектируемые clock/id-провайдеры.
+
+## 4. Integration-тесты
+
+Ключевые сценарии (реальные PG/Redis/FS):
+
+1. **Транзакционность outbox**: создание задачи → jobs+events в одной транзакции; откат при ошибке; relay публикует после коммита; сбой relay до публикации → повторная доставка без дублей состояния.
+2. **tus flow**: pre-create отказ (quota/admission), finish → quarantine → scan → ready; повторный finish идемпотентен; expiration cleanup.
+3. **Leases**: захват, heartbeat, истечение → sweep → retrying; дубль Celery-сообщения → no-op; зомби-Worker с истёкшим lease не пишет результат.
+4. **Отмена**: queued/processing/cooperative; batch cancel; очистка workdir.
+5. **Batch**: continue/fail_fast, агрегация статусов, прогресс.
+6. **Realtime**: WS ticket auth, fanout, дедуп, catch-up after_seq; SSE fallback; потеря Redis → восстановление доставки.
+7. **Storage**: дедуп/ref_count, promote, Range/206/416/ETag, GC grace, integrity sweep, trash retention.
+8. **Sandbox**: выход за workdir блокируется, сетевая попытка блокируется, rlimits/timeout срабатывают, классы ошибок верны.
+9. **Backup/restore**: цикл backup→verify→scratch restore; file-level restore; retention.
+10. **Update flow**: expand→rollout→gates; rollback; plugin staged update/rollback.
+
+## 5. Golden-корпус конвертаций
+
+- Структура: `tests/golden/<family>/<pair>/` — input-файлы (собственные/лицензионно чистые), `expected.json` (страницы, текстовые якоря, SSIM-базлайн, размерные допуски, шрифты), эталонные выходы не коммитятся (генерируются и сравниваются по свойствам).
+- Покрытие корпуса: простые/сложные документы (таблицы, изображения, шрифты, кириллица), многостраничные, большие (100+ страниц), сканы для OCR, «плохие» входы (битые, защищённые) → ожидаемые ошибки.
+- Процедура верификации пары: конвертация → QA-проверки → метрики в допусках → `verified_pairs` плагина обновляется (CI-артефакт/этапный отчёт). Без этого пара не заявляется (API/UI).
+- Регрессия: golden-тесты запускаются на каждом этапе конвертеров (12–17), при обновлении инструментов/плагинов/зависимостей и в nightly CI; деградация метрик за допуски блокирует релиз.
+- Допуски калибруются на этапе внедрения семейства и фиксируются в expected.json (изменение допуска — ADR/CHANGELOG).
+
+## 6. Тесты миграций
+
+- `upgrade head` на чистой БД (все ревизии линейно).
+- `upgrade` с предыдущей версии на копии production-подобных данных (seed-дамп).
+- `downgrade` для обратимых ревизий; необратимые — помечены и покрыты PITR-сценарием.
+- Проверка совместимости кода N-1 со схемой N (expand) — smoke-тест в CI обновления.
+- Линтер миграций: запрет разрушительных операций без явной метки `contract` + подтверждения.
+
+## 7. Contract-тесты API
+
+- Каждый эндпоинт: статус-коды, схема ответа (openapi), error envelope, пагинация, заголовки rate-limit.
+- Authz-матрица: user/admin/api-key scopes × эндпоинты; IDOR-негативы (чужие file/job/folder → 404); WS/SSE channel-права.
+- Идемпотентность: повтор POST с тем же ключом/телом; конфликт ключа → 409.
+- Генерация frontend-типов из OpenAPI в CI: рассинхрон — ошибка сборки.
+
+## 8. Frontend-тесты
+
+- Vitest: UI-kit (StatusChip все статусы, DataTable сортировка/выбор/пагинация, EmptyState, ConfirmDialog), формы (zod-схемы, серверные ошибки), stores, theme (контраст токенов ≥ 4.5:1 программно), realtime-менеджер (fallback-цепочка, дедуп, catch-up), tus-hook (resume).
+- MSW: сценарии 401→refresh, 429/503→retry-banner, offline.
+- Playwright E2E (критические потоки): login/logout; upload с обрывом и resume; convert single + batch; cancel/retry; trash/restore/purge-confirm; preview; theme switch; notifications; settings save; catalog admin install/activate/rollback; system pages live-обновление.
+- axe-core: 0 критических нарушений на всех 9 страницах (light/dark).
+- Визуальные снапшоты ключевых страниц (light/dark, xs/lg) — допуски калибруются; изменения дизайн-токенов требуют обновления снапшотов осознанно.
+
+## 9. Нагрузочное тестирование (этап 21)
+
+Инструмент: locust (Python, в стеке команды; D-025). Сценарии:
+
+| Сценарий | Нагрузка | Цель |
+|----------|----------|------|
+| mixed steady | по профилю: office 2, pdf 2, ocr 1, image 2, text 2 параллельно, 30 мин | подтверждение базового профиля |
+| office peak | 10 задач office подряд, большие docx/pptx | очередь, dispatch latency, PSI |
+| ocr heavy | 5 сканов 100+ страниц | timeout, RAM peak, очередь |
+| big files | pdf 1–2 GiB upload/download/convert | потоковость (RAM API/worker не растёт линейно), Range, disk |
+| batch 100 | 100 items continue | агрегация, справедливость, дренирование |
+| stability | mixed 2 ч | утечки памяти, рост очередей, lease expirations |
+| upload storm | 20 параллельных tus-загрузок | admission, staging, rate limits |
+
+Метрики: peak RSS (cgroup memory.peak), p50/p95 длительности, dispatch latency, queue depth, PSI, OOM-kill count, ошибки.
+
+**Критерии подтверждения профиля**: 0 OOM при базовой concurrency; p95 в soft timeout; PSI в порогах §9 RESOURCE_MANAGEMENT; очередь дренируется; восстановление после пика без вмешательства. Результат — уточнённые settings + ADR-корректировка профиля + отчёт.
+
+## 10. Security-тесты
+
+- Чеклист SECURITY.md §19 (порты, TLS, Argon2id, rotation/reuse, scopes/IDOR, tickets, rate/lockout, CORS/CSRF/headers, sandbox, аудит, аудит зависимостей).
+- FILE_SECURITY.md §10: EICAR, zip-bomb, JS-PDF, macro-docm, SVG-script/XXE, pixel-bomb, zip-slip, расширение/сигнатура mismatch.
+- Негативы: path traversal в именах/путях, JWT alg-confusion/expired/подпись, refresh reuse параллельный, ticket reuse, SQL-инъекции (ORM-параметризация), XSS в preview (CSP/sandbox).
+- pip-audit / npm audit: критические уязвимости блокируют CI; trivy образов — optional gate этапа 22.
+
+## 11. Chaos/Recovery-тесты
+
+Сценарии RECOVERY.md §9 автоматизируются (compose kill/pause/fill): worker crash, api crash, Redis outage, disk full, object corruption, tool hang, duplicate delivery, WS→SSE→polling. Критерий: нет потери данных/невосстановимого состояния; алерты срабатывают; восстановление в RTO.
+
+## 12. CI-пайплайн (план этапа 1)
+
+```
+PR:
+  lint (ruff, eslint) → typecheck (mypy, tsc) → unit (pytest, vitest) + coverage gates
+  → integration (compose test-profile) → contract → migrations check
+  → frontend build + openapi codegen sync → e2e smoke (Playwright)
+  → security audit (pip-audit, npm audit)
+nightly:
+  golden full corpus → e2e full + axe + visual snapshots → chaos suite → load smoke
+release gate (этап 22):
+  все PR-gates + load profile confirmation + restore drill + security checklist + digest pinning
+```
+
+Flaky-политика: тест помечается flaky → карантин с issue → починка ≤ 1 этап; молчаливое отключение/скип тестов запрещён (AGENTS.md).
+
+## 13. Тестовые данные
+
+- Только синтетические/собственные документы; реальные пользовательские данные в тестах/CI запрещены.
+- Корпус версионируется в репозитории (лицензионная чистота фиксируется в README корпуса).
+- Секреты тестового окружения — отдельные, не production.
+
+## 14. Соответствие этапам
+
+Обязательные тесты каждого этапа перечислены в IMPLEMENTATION_PLAN.md (раздел «Обязательные тесты»); данный документ задаёт общие правила и инфраструктуру. Этап 21 консолидирует: полный golden, load-подтверждение профиля, security-чеклист, chaos, restore drill, e2e+a11y.

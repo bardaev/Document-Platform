@@ -1,0 +1,507 @@
+# DATABASE.md — Схема данных PostgreSQL
+
+Версия: 1.0 (ЭТАП 0). PostgreSQL 17, SQLAlchemy 2 + Alembic, драйвер psycopg3 (D-003).
+
+**Источник истины.** PostgreSQL хранит всё долговременное состояние: файлы/объекты (метаданные), задачи, события (Outbox + история), уведомления, аудит, плагины, настройки, ресурсы, бэкапы. Redis источником истины не является. Файлы в БД не хранятся — только метаданные и ссылки на объекты ФС (STORAGE.md).
+
+DDL ниже — **иллюстративная спецификация** для этапа 2; реальные миграции создаются Alembic на этапе 2, не сейчас.
+
+---
+
+## 1. Соглашения
+
+- PK: `uuid DEFAULT gen_random_uuid()` (исключение: `events`, `audit_log`, `resource_samples` — `bigserial` для монотонной упорядоченности).
+- Время: `timestamptz`, UTC, `created_at/updated_at` где применимо.
+- Имена: snake_case, множественное число для таблиц.
+- FK: `ON DELETE RESTRICT` по умолчанию (защита от случайного удаления); каскады только для чисто вспомогательных связей (job_inputs/outputs).
+- JSONB: параметры, отчёты, манифесты — с валидацией на уровне приложения (pydantic/zod-схемы в API).
+- Enum-типы PostgreSQL для статусов; добавление значения — миграция `ALTER TYPE ... ADD VALUE` (expand).
+- Мягкое удаление пользовательских сущностей (files → trashed), физическое — только по retention/явной команде.
+
+## 2. Перечисления (enum)
+
+```sql
+CREATE TYPE user_role        AS ENUM ('admin', 'user');
+CREATE TYPE file_status      AS ENUM ('staged', 'quarantined', 'ready', 'trashed', 'deleted');
+CREATE TYPE scan_status      AS ENUM ('pending', 'scanning', 'clean', 'infected', 'suspicious', 'skipped', 'error');
+CREATE TYPE job_status       AS ENUM ('queued', 'validating', 'processing', 'succeeded',
+                                      'failed', 'cancel_requested', 'cancelled', 'retrying');
+CREATE TYPE job_type         AS ENUM ('convert', 'batch', 'scan', 'preview', 'backup',
+                                      'gc', 'sweep', 'integrity_audit', 'retention', 'aggregate_metrics');
+CREATE TYPE job_family       AS ENUM ('office', 'pdf', 'ocr', 'image', 'text', 'maintenance');
+CREATE TYPE quality_profile  AS ENUM ('fidelity_first', 'editable', 'archival', 'compact');
+CREATE TYPE quality_verdict  AS ENUM ('pass', 'warn', 'fail');
+CREATE TYPE plugin_status    AS ENUM ('installed', 'active', 'disabled', 'quarantined');
+CREATE TYPE backup_kind      AS ENUM ('daily', 'weekly', 'monthly', 'manual', 'pre_update');
+CREATE TYPE backup_status    AS ENUM ('running', 'completed', 'verified', 'failed', 'expired');
+```
+
+## 3. Таблицы
+
+### 3.1 users
+
+```sql
+CREATE TABLE users (
+    id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    username          text NOT NULL UNIQUE CHECK (length(username) BETWEEN 3 AND 64),
+    email             text UNIQUE,
+    password_hash     text NOT NULL,               -- Argon2id encoded string
+    role              user_role NOT NULL DEFAULT 'user',
+    is_active         boolean NOT NULL DEFAULT true,
+    failed_attempts   integer NOT NULL DEFAULT 0,
+    locked_until      timestamptz,
+    password_changed_at timestamptz NOT NULL DEFAULT now(),
+    last_login_at     timestamptz,
+    created_at        timestamptz NOT NULL DEFAULT now(),
+    updated_at        timestamptz NOT NULL DEFAULT now()
+);
+```
+
+- Регистрация закрыта; пользователей создаёт admin (D-021). Bootstrap первого admin — CLI на этапе 5.
+- `password_hash` — строка argon2-cffi (параметры внутри encoded hash; версионирование параметров поддерживается rehash при login).
+
+### 3.2 refresh_tokens
+
+```sql
+CREATE TABLE refresh_tokens (
+    id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id      uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash   text NOT NULL UNIQUE,             -- SHA256 от секрета токена
+    family_id    uuid NOT NULL,                    -- семейство ротации
+    parent_id    uuid REFERENCES refresh_tokens(id),
+    expires_at   timestamptz NOT NULL,
+    revoked_at   timestamptz,
+    revoke_reason text,                            -- rotated | reuse_detected | logout | password_change | admin
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    user_agent   text,
+    ip           inet
+);
+CREATE INDEX ix_refresh_family ON refresh_tokens(family_id);
+CREATE INDEX ix_refresh_user_active ON refresh_tokens(user_id) WHERE revoked_at IS NULL;
+```
+
+Rotation: предъявленный токен помечается `revoked_at=rotated`, выдаётся дочерний в том же `family_id`. Повторное предъявление уже использованного токена ⇒ отзыв всего семейства (`reuse_detected`) + аудит + уведомление (SECURITY.md §4).
+
+### 3.3 api_keys
+
+```sql
+CREATE TABLE api_keys (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name        text NOT NULL,
+    key_prefix  text NOT NULL,                     -- 'dpk_' + 8 символов для отображения
+    key_hash    text NOT NULL UNIQUE,              -- SHA256 полного ключа
+    scopes      text[] NOT NULL DEFAULT '{}',      -- files:read, files:write, jobs:read, jobs:write, admin:*
+    expires_at  timestamptz,
+    revoked_at  timestamptz,
+    last_used_at timestamptz,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id, name)
+);
+```
+
+Полный ключ показывается один раз при создании. Scope `admin:*` разрешён только пользователям с ролью admin.
+
+### 3.4 folders
+
+```sql
+CREATE TABLE folders (
+    id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_id   uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    parent_id  uuid REFERENCES folders(id) ON DELETE RESTRICT,
+    name       text NOT NULL CHECK (length(name) BETWEEN 1 AND 255),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    trashed_at timestamptz,
+    UNIQUE (owner_id, parent_id, name)
+);
+```
+
+Простая иерархия папок (D-020). Корень — `parent_id IS NULL`. Циклы запрещены проверкой в сервисе + триггером (этап 3).
+
+### 3.5 objects
+
+```sql
+CREATE TABLE objects (
+    id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    sha256       char(64) NOT NULL UNIQUE,
+    size         bigint NOT NULL CHECK (size >= 0),
+    storage_path text NOT NULL,                    -- objects/ab/cd/<sha256>
+    ref_count    integer NOT NULL DEFAULT 0 CHECK (ref_count >= 0),
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    verified_at  timestamptz,                      -- последняя проверка SHA256 sweep
+    CHECK (sha256 ~ '^[0-9a-f]{64}$')
+);
+CREATE INDEX ix_objects_zero_refs ON objects(ref_count) WHERE ref_count = 0;
+```
+
+Контент-адресация и дедупликация: один объект — много файлов (`files.object_id`). `ref_count` транзакционен; GC удаляет объекты с `ref_count=0` после grace 7 дней (STORAGE.md §7).
+
+### 3.6 files
+
+```sql
+CREATE TABLE files (
+    id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_id      uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    folder_id     uuid REFERENCES folders(id) ON DELETE RESTRICT,
+    object_id     uuid REFERENCES objects(id) ON DELETE RESTRICT,
+    name          text NOT NULL CHECK (length(name) BETWEEN 1 AND 255),
+    size          bigint NOT NULL,
+    sha256        char(64) NOT NULL,
+    mime_type     text NOT NULL,                   -- определённый по сигнатуре, не по расширению
+    declared_ext  text,                            -- расширение исходного имени
+    status        file_status NOT NULL DEFAULT 'staged',
+    scan_status   scan_status NOT NULL DEFAULT 'pending',
+    scan_report   jsonb,
+    source        text NOT NULL DEFAULT 'upload',  -- upload | conversion | system
+    origin_job_id uuid REFERENCES jobs(id),        -- для результатов конвертации
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    trashed_at    timestamptz,
+    deleted_at    timestamptz
+);
+-- Уникальность имени — только для готовых файлов (partial unique index ниже);
+-- trashed/deleted файлы не конфликтуют с новыми именами в той же папке.
+CREATE INDEX ix_files_owner_status ON files(owner_id, status, created_at DESC);
+CREATE INDEX ix_files_folder ON files(folder_id) WHERE status = 'ready';
+CREATE INDEX ix_files_sha ON files(sha256);
+CREATE INDEX ix_files_trashed ON files(trashed_at) WHERE status = 'trashed';
+CREATE UNIQUE INDEX ux_files_ready_name ON files(owner_id, folder_id, name) WHERE status = 'ready';
+```
+
+- `object_id` NULL пока файл в staging/quarantine без promote.
+- Жизненный цикл: staged → quarantined → ready → trashed → deleted (FILE_SECURITY.md, STORAGE.md).
+- Имя sanitизируется (запрет `/`, `\0`, управляющих символов, зарезервированных имён); уникальность готовых файлов в папке — partial unique index.
+
+### 3.7 upload_sessions
+
+```sql
+CREATE TABLE upload_sessions (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),  -- = tus upload id
+    user_id     uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    file_name   text NOT NULL,
+    declared_size bigint,
+    offset      bigint NOT NULL DEFAULT 0,
+    status      text NOT NULL DEFAULT 'active',    -- active | finished | cancelled | expired
+    folder_id   uuid REFERENCES folders(id),
+    sha256      char(64),                          -- заполняется post-finish
+    file_id     uuid REFERENCES files(id),
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    expires_at  timestamptz NOT NULL,              -- now() + interval '24 hours'
+    finished_at timestamptz
+);
+CREATE INDEX ix_upload_active ON upload_sessions(status, expires_at);
+```
+
+Создаётся pre-create hook tusd, обновляется post-finish/post-terminate hooks. Незавершённые сессии истекают через 24 ч; staging-файлы чистит Recovery Manager.
+
+### 3.8 jobs
+
+```sql
+CREATE TABLE jobs (
+    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_id        uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    parent_id       uuid REFERENCES jobs(id) ON DELETE RESTRICT,   -- batch parent
+    type            job_type NOT NULL,
+    family          job_family NOT NULL,
+    status          job_status NOT NULL DEFAULT 'queued',
+    priority        smallint NOT NULL DEFAULT 5 CHECK (priority BETWEEN 0 AND 9), -- 9 = высший
+    idempotency_key text,
+    params          jsonb NOT NULL DEFAULT '{}',   -- target_format, options, batch policy
+    profile         quality_profile,               -- для convert
+    plan            jsonb,                         -- ConversionPlan: plugin, steps, resource class
+    progress        smallint NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
+    stage           text,                          -- текущий шаг конвейера (человекочитаемо)
+    attempts        smallint NOT NULL DEFAULT 0,
+    max_attempts    smallint NOT NULL DEFAULT 3,
+    next_retry_at   timestamptz,
+    lease_owner     text,                          -- worker hostname/pid
+    lease_expires_at timestamptz,
+    heartbeat_at    timestamptz,
+    celery_task_id  uuid,
+    error           jsonb,                         -- {code, message, details, retryable}
+    quality_report  jsonb,                         -- QualityReport (QUALITY_ASSURANCE.md §6)
+    quality_verdict quality_verdict,
+    cancel_requested_at timestamptz,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    updated_at      timestamptz NOT NULL DEFAULT now(),
+    started_at      timestamptz,
+    finished_at     timestamptz,
+    UNIQUE (owner_id, idempotency_key)
+);
+CREATE INDEX ix_jobs_owner_created ON jobs(owner_id, created_at DESC);
+CREATE INDEX ix_jobs_status ON jobs(status, family, priority DESC, created_at);
+CREATE INDEX ix_jobs_lease ON jobs(lease_expires_at) WHERE status IN ('processing', 'validating');
+CREATE INDEX ix_jobs_parent ON jobs(parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX ix_jobs_retry ON jobs(next_retry_at) WHERE status = 'retrying';
+CREATE INDEX ix_jobs_dispatch ON jobs(status, family) WHERE status = 'queued';
+```
+
+- State machine и переходы — TASK_QUEUE.md §3. Прямой UPDATE статуса вне Job Manager запрещён (архитектурное правило; сервисный слой + code review).
+- `idempotency_key` уникален в рамках владельца; повторный POST с тем же ключом возвращает существующую задачу (200 вместо 202).
+- Batch: parent `type=batch`, дети `type=convert` с `parent_id`; статус parent вычисляется из детей (TASK_QUEUE.md §8).
+
+### 3.9 job_inputs / job_outputs
+
+```sql
+CREATE TABLE job_inputs (
+    job_id   uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    file_id  uuid NOT NULL REFERENCES files(id) ON DELETE RESTRICT,
+    ordinal  smallint NOT NULL DEFAULT 0,
+    PRIMARY KEY (job_id, file_id)
+);
+CREATE TABLE job_outputs (
+    job_id    uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    file_id   uuid NOT NULL REFERENCES files(id) ON DELETE RESTRICT,
+    ordinal   smallint NOT NULL DEFAULT 0,
+    role      text NOT NULL DEFAULT 'result',      -- result | sidecar | report
+    PRIMARY KEY (job_id, file_id)
+);
+```
+
+Результаты — новые файлы/объекты; входные файлы неизменяемы (инвариант 3 PROJECT.md).
+
+### 3.10 job_attempts
+
+```sql
+CREATE TABLE job_attempts (
+    id          bigserial PRIMARY KEY,
+    job_id      uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    attempt_no  smallint NOT NULL,
+    worker_id   text NOT NULL,
+    lease_token uuid NOT NULL,
+    started_at  timestamptz NOT NULL DEFAULT now(),
+    finished_at timestamptz,
+    status      job_status,
+    error       jsonb,
+    duration_ms integer,
+    UNIQUE (job_id, attempt_no)
+);
+```
+
+История попыток для диагностики и Recovery (worker_lost). Retention 180 дней.
+
+### 3.11 events (Outbox + история)
+
+```sql
+CREATE TABLE events (
+    seq           bigserial PRIMARY KEY,           -- монотонный порядок для after_seq
+    id            uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    type          text NOT NULL,                   -- job.status_changed, file.ready, ...
+    schema_version smallint NOT NULL DEFAULT 1,
+    aggregate_type text NOT NULL,                  -- job | file | batch | plugin | system | backup
+    aggregate_id  uuid,
+    user_id       uuid REFERENCES users(id),       -- NULL = системное (admin-канал)
+    payload       jsonb NOT NULL DEFAULT '{}',
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    published_at  timestamptz                      -- NULL = outbox pending
+);
+CREATE INDEX ix_events_outbox ON events(seq) WHERE published_at IS NULL;
+CREATE INDEX ix_events_aggregate ON events(aggregate_type, aggregate_id, seq);
+CREATE INDEX ix_events_user ON events(user_id, seq);
+CREATE INDEX ix_events_created ON events(created_at);
+```
+
+- **Одна транзакция**: изменение сущности + INSERT events (D-002). Relay читает `WHERE published_at IS NULL ORDER BY seq FOR UPDATE SKIP LOCKED LIMIT 100`, публикует в Redis, ставит `published_at`.
+- Конверт и таксономия событий — API_SPECIFICATION.md §7, TASK_QUEUE.md §9.
+- Retention: 365 дней по умолчанию; старше — архивируется в бэкап и удаляется maintenance-задачей (долговременная история сохраняется в архивах).
+- Таблица append-only: приложение не делает UPDATE кроме `published_at`; DELETE только retention-задачей.
+
+### 3.12 notifications
+
+```sql
+CREATE TABLE notifications (
+    id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    type       text NOT NULL,                      -- job_done | job_failed | batch_done | quarantine_detected | resource_alert | backup_failed | update_available | plugin_error
+    severity   text NOT NULL DEFAULT 'info',       -- info | success | warning | error
+    title      text NOT NULL,
+    body       text,
+    payload    jsonb NOT NULL DEFAULT '{}',        -- ссылки: job_id, file_id, ...
+    source_event_seq bigint REFERENCES events(seq),
+    read_at    timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_notifications_user ON notifications(user_id, created_at DESC);
+CREATE INDEX ix_notifications_unread ON notifications(user_id) WHERE read_at IS NULL;
+```
+
+Создаются только Event Manager-потребителями доменных событий. Retention 90 дней (прочитанные — 30).
+
+### 3.13 audit_log
+
+```sql
+CREATE TABLE audit_log (
+    id          bigserial PRIMARY KEY,
+    actor_id    uuid,                              -- NULL = система
+    actor_type  text NOT NULL,                     -- user | api_key | system
+    action      text NOT NULL,                     -- auth.login, file.trash, plugin.activate, settings.update, ...
+    target_type text,
+    target_id   uuid,
+    result      text NOT NULL DEFAULT 'success',   -- success | denied | error
+    ip          inet,
+    user_agent  text,
+    request_id  uuid,
+    payload     jsonb NOT NULL DEFAULT '{}',
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_audit_created ON audit_log(created_at);
+CREATE INDEX ix_audit_actor ON audit_log(actor_id, created_at);
+CREATE INDEX ix_audit_target ON audit_log(target_type, target_id);
+```
+
+Append-only: роль приложения `app_rw` не имеет UPDATE/DELETE на audit_log. Хранится бессрочно (архивируется бэкапами). Пишется в той же транзакции, что и действие, где возможно.
+
+### 3.14 plugins / plugin_versions
+
+```sql
+CREATE TABLE plugins (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    name        text NOT NULL UNIQUE,              -- 'office-libreoffice', 'pdf-core', ...
+    status      plugin_status NOT NULL DEFAULT 'installed',
+    active_version_id uuid,                        -- FK ниже (deferrable)
+    installed_by uuid REFERENCES users(id),
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE plugin_versions (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    plugin_id   uuid NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+    version     text NOT NULL,                     -- semver
+    sdk_version text NOT NULL,                     -- совместимость SDK
+    manifest    jsonb NOT NULL,                    -- валидированный манифест (PLUGIN_SDK.md §3)
+    package_path text NOT NULL,                    -- путь пакета в plugin store
+    sha256      char(64) NOT NULL,
+    status      plugin_status NOT NULL DEFAULT 'installed',
+    health      jsonb,                             -- последний canary/health результат
+    installed_by uuid REFERENCES users(id),
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (plugin_id, version)
+);
+ALTER TABLE plugins ADD CONSTRAINT fk_active_version
+    FOREIGN KEY (active_version_id) REFERENCES plugin_versions(id) DEFERRABLE INITIALLY DEFERRED;
+```
+
+Rollback плагина = переключение `active_version_id` на предыдущую проверенную версию (UPDATE_MANAGEMENT.md §5).
+
+### 3.15 resource_samples
+
+```sql
+CREATE TABLE resource_samples (
+    id          bigserial PRIMARY KEY,
+    ts          timestamptz NOT NULL DEFAULT now(),
+    cpu_pct     real,
+    load1       real,
+    mem_used    bigint,
+    mem_total   bigint,
+    swap_used   bigint,
+    disk_used   bigint,
+    disk_total  bigint,
+    psi_cpu_some real, psi_cpu_full real,
+    psi_mem_some real, psi_mem_full real,
+    psi_io_some  real, psi_io_full  real,
+    queue_depths jsonb NOT NULL DEFAULT '{}',      -- {office: n, pdf: n, ...}
+    active_jobs  jsonb NOT NULL DEFAULT '{}',      -- {family: {running, concurrency, limit}}
+    admission    jsonb                             -- текущие решения/паузы
+);
+CREATE INDEX ix_samples_ts ON resource_samples(ts);
+```
+
+Периодический sample каждые 5 с (maintenance). Retention: raw 7 дней; часовые агрегаты — отдельная таблица `resource_samples_hourly` (та же структура + bucket), 90 дней. Агрегация — maintenance-задача. Партиционирование по месяцам — путь оптимизации при росте (не в v1).
+
+### 3.16 settings
+
+```sql
+CREATE TABLE settings (
+    key        text PRIMARY KEY,                   -- 'resources.profile.office.concurrency', 'security.clamav.required', ...
+    value      jsonb NOT NULL,
+    updated_by uuid REFERENCES users(id),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+Runtime-конфигурация: БД — источник истины, переменные окружения — defaults первого старта. Изменение — admin API + аудит + событие `system.settings_changed`. Кэш в памяти API/Worker с инвалидацией по событию (Redis pub/sub — только транспорт).
+
+### 3.17 backups
+
+```sql
+CREATE TABLE backups (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    kind        backup_kind NOT NULL,
+    status      backup_status NOT NULL DEFAULT 'running',
+    path        text NOT NULL,                     -- backups/daily/2026-12-14/
+    size_bytes  bigint,
+    manifest    jsonb,                             -- список файлов + sha256 + метки WAL
+    db_lsn      pg_lsn,                            -- точка консистентности БД
+    started_at  timestamptz NOT NULL DEFAULT now(),
+    finished_at timestamptz,
+    verified_at timestamptz,
+    error       jsonb,
+    created_by  uuid REFERENCES users(id)          -- NULL = scheduler
+);
+CREATE INDEX ix_backups_kind ON backups(kind, started_at DESC);
+```
+
+## 4. Роли БД и права
+
+| Роль | Права |
+|------|-------|
+| `app_rw` | SELECT/INSERT/UPDATE/DELETE на доменных таблицах; **без UPDATE/DELETE на audit_log**; без DDL |
+| `app_migrator` | DDL для Alembic; используется только миграциями |
+| `app_ro` | SELECT для мониторинга/диагностики |
+| `backup` | pg_dump + чтение WAL-архива |
+
+Пароли ролей — секреты развёртывания (DEPLOYMENT.md §5). Подключение API — пул psycopg (async), Worker — sync-пул; размеры пулов учитываются в резерве RAM PostgreSQL.
+
+## 5. Индексы и производительность (сводка)
+
+- Горячие запросы: список файлов владельца (keyset по created_at), список задач по статусу/семейству, outbox pending, lease sweep, notifications unread, events after_seq. Все покрыты индексами выше.
+- Keyset-пагинация (`cursor`) вместо OFFSET для больших списков (API_SPECIFICATION.md §4).
+- `jobs` и `events` — самые растущие таблицы; retention-задачи обязательны (этап 20).
+- VACUUM/ANALYZE — autovacuum с тюнингом для events/jobs (этап 22).
+- Транзакции короткие; длинные операции (конвертация) никогда не держат транзакцию открытой — только атомарные переходы состояния.
+
+## 6. Миграции (Alembic)
+
+Правила (обязательны, AGENTS.md):
+
+1. Одна линейная история, один head; имя ревизии осмысленное (`0007_jobs_lease`).
+2. **Expand/contract**: добавление nullable-колонки/таблицы → backfill → переключение кода → удаление старого отдельной миграцией после подтверждения. Запрещены разрушительные миграции без бэкапа и явного подтверждения.
+3. Каждая миграция проверяется: `upgrade head` на чистой БД + `upgrade` с предыдущей версии на копии production-данных + `downgrade` (где обратимо) — в CI (TESTING.md §6).
+4. `ALTER TYPE ... ADD VALUE` для новых статусов — только expand; удаление значений enum запрещено без contract-процедуры.
+5. Миграции выполняются Update Manager до rollout нового кода; код совместим с N-1 схемой на время rollout.
+6. Данные миграций (backfill) — батчами, без длительных блокировок; индекс — `CREATE INDEX CONCURRENTLY` вне транзакции где нужно.
+
+## 7. Retention и очистка (сводка)
+
+| Данные | Политика по умолчанию | Механизм |
+|--------|----------------------|----------|
+| files trashed | 30 дней → purge | retention-задача (явное основание: согласованная политика) |
+| objects ref_count=0 | grace 7 дней → удаление FS + строки | GC mark-and-sweep |
+| upload_sessions expired | 24 ч → отмена + очистка staging | Recovery orphan_cleanup |
+| work/<job_id> | сразу после завершения задачи; осиротевшие > 24 ч | Worker cleanup + sweep |
+| events | 365 дней → архив в бэкап, затем удаление | retention-задача |
+| job_attempts | 180 дней | retention |
+| notifications | 90 дней (прочитанные 30) | retention |
+| resource_samples raw | 7 дней; hourly 90 дней | aggregate + retention |
+| audit_log | бессрочно, архивация бэкапами | — |
+| backups | 7 daily / 4 weekly / 6 monthly | Backup Manager retention |
+| WAL archive | до последнего полного бэкапа + запас | Backup Manager |
+
+Все удаления логируются в аудит и сопровождаются событиями. Удаление пользовательских данных вне этих политик — только явной командой пользователя (AGENTS.md).
+
+## 8. Seed / bootstrap
+
+1. Миграции `upgrade head`.
+2. CLI `bootstrap-admin`: создаёт первого admin (имя/пароль из env или интерактивно; пароль — Argon2id), идемпотентно.
+3. Defaults settings: ресурсный профиль 64 GB (RESOURCE_MANAGEMENT.md §8), retention, security-политики, quality-пороги.
+4. Регистрация встроенных плагинов из `plugins/` (версии запиннены; активация — явная, этап 10+).
+5. Проверка каталогов хранилища и прав (этап 1/3).
+
+## 9. Целостность и защита от потери данных
+
+- `synchronous_commit=on`, `full_page_writes=on`, WAL-архивирование (`archive_mode=on`, `archive_timeout=300`) в `backups/wal` (RECOVERY.md, BACKUP_RESTORE.md).
+- FK RESTRICT против каскадного удаления пользовательских данных.
+- Уникальные ограничения идемпотентности (idempotency_key, sha256, token_hash).
+- Транзакционные переходы задач с оптимистичной блокировкой (`UPDATE ... WHERE status=<ожидаемый> RETURNING`); конфликт ⇒ повторное чтение, не слепая перезапись.
+- Периодический integrity_audit: FS ↔ objects ↔ files ↔ ref_count (RECOVERY.md §7).

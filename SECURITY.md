@@ -1,0 +1,183 @@
+# SECURITY.md — Безопасность платформы
+
+Версия: 1.0 (ЭТАП 0). Принцип Security-first. Изоляция конвертеров и проверка файлов — FILE_SECURITY.md; ресурсы — RESOURCE_MANAGEMENT.md.
+
+---
+
+## 1. Модель угроз (кратко)
+
+| Угроза | Вектор | Меры |
+|--------|--------|------|
+| Компрометация учётной записи | перебор пароля, утечка токена | Argon2id, lockout, rotation, reuse detection, короткие access JWT |
+| Несанкционированный доступ к данным | IDOR, слабые scope | owner-проверки на каждом запросе, scope API-ключей, 404 вместо 403 для чужих сущностей |
+| Вредоносный документ | загрузка → конвертация | карантин, сигнатуры, ClamAV optional, sandbox без сети, rlimits (FILE_SECURITY.md) |
+| Побег из sandbox | exploit конвертера | отдельный процесс/uid, fs-jail, no-new-privileges, cap_drop ALL, cgroups, обновления инструментов |
+| DoS/перегрузка | большие файлы, очередь, fork-bomb | Admission, Scheduler, PSI, pids/FSIZE/AS лимиты, rate limiting |
+| Перехват трафика | интернет/VPN/LAN | TLS только через Caddy, HSTS, Secure cookies |
+| CSRF/XSS | браузерный клиент | SameSite=Strict, Origin-проверки, CSP, токены не в localStorage |
+| Утечка секретов | репозиторий, логи | secrets вне git, маскирование в логах, ротация |
+| Потеря/порча данных | сбой, ошибка обновления | PG-истина, outbox, WAL, бэкапы, expand/contract (RECOVERY/BACKUP/UPDATE) |
+| Прямой доступ к БД/Redis | интернет | порты не публикуются, только внутренняя docker-сеть, пароли |
+
+## 2. Сетевой периметр
+
+- Единственная публичная точка — **Caddy :80/:443**. HTTP→HTTPS редирект.
+- PostgreSQL, Redis, tusd, API, Worker, ONLYOFFICE, ClamAV — **без публикуемых портов**, только внутренняя docker-сеть (`internal`). Прямой доступ из интернета невозможен по конфигурации compose (этап 1/22 проверяет тестом).
+- Доступ из LAN/VPN/интернета — одинаково через Caddy; VPN (WireGuard/Tailscale и т.п.) — внешний к платформе уровень, платформа работает поверх любой IP-связности.
+- Внутренние вызовы (tusd hooks → API) аутентифицируются shared-secret заголовком `X-Internal-Token` + сетевая изоляция; внутренние пути не маршрутизируются Caddy.
+- `/metrics`, `/healthz`, `/readyz` — только внутренняя сеть.
+
+## 3. TLS (Caddy)
+
+Режимы (settings deployment, D-031/Q-001):
+
+1. **public**: домен + ACME (Let's Encrypt/ZeroSSL) автоматически; HSTS включён.
+2. **lan**: внутренний CA Caddy (`tls internal`) или собственный сертификат; клиенты LAN доверяют CA (инструкция в DEPLOYMENT.md).
+3. **vpn/self-signed**: self-signed с инструкцией доверия; HSTS не включается до подтверждения доверия.
+
+Минимум TLS 1.2 (рекомендовано 1.3), современные cipher suites по умолчанию Caddy. Сертификаты/ключи — вне репозитория, права 0600.
+
+## 4. Пароли: Argon2id
+
+- Библиотека `argon2-cffi` (D-007). Параметры: **m=65536 KiB (64 MiB), t=3, p=4**, salt 16 B, hash 32 B (encoded string хранится в `users.password_hash`).
+- Политика пароля: ≥ 12 символов, проверка по списку утечек не обязательна в v1 (offline personal server), запрет пустых/тривиальных; смена пароля инвалидирует все refresh-семейства.
+- Rehash при login, если параметры устарели (прозрачное усиление).
+- Пароли никогда не логируются; bootstrap-пароль из env/секрета, не в коде.
+
+## 5. JWT access
+
+- HS256 (D-006): секрет ≥ 256 бит из секрета развёртывания; монолит — один верификатор, асимметрия не нужна в v1; путь к RS/EdDSA при выносе сервисов зафиксирован.
+- Claims: `sub`, `role`, `iat`, `exp` (15 мин), `jti`, `typ=access`, `kid` (версия ключа).
+- Хранение на клиенте: **только в памяти** (не localStorage/sessionStorage) — снижение риска XSS-кражи; после перезагрузки страницы — refresh-flow.
+- Ротация секрета: два активных kid (grace 15 мин), процедура в DEPLOYMENT.md; все access истекают естественно.
+- Проверка на каждом запросе: подпись, exp, typ, активность пользователя (`is_active`), блокировка (`locked_until`).
+
+## 6. Refresh Token Rotation
+
+- Refresh — криптостойкий случайный секрет (256 бит), в БД только SHA256 (`refresh_tokens.token_hash`).
+- Cookie `dp_refresh`: HttpOnly, Secure, SameSite=Strict, Path=`/api/v1/auth`, Max-Age 30 дней.
+- Flow: `POST /auth/refresh` → старый токен помечается `revoked(rotated)`, выдаётся дочерний в том же `family_id` + новый access.
+- **Reuse detection**: предъявление уже ротированного/отозванного токена ⇒ отзыв всего семейства, аудит `auth.refresh_reuse`, уведомление пользователю, требование повторного login.
+- Logout / смена пароля / admin-завершение сессии ⇒ отзыв семейства. Истёкшие токены чистит retention.
+- CSRF-защита refresh-эндпоинта — §12.
+
+## 7. API Keys
+
+- Формат `dpk_<43 url-safe символа>` (256 бит энтропии); в БД — SHA256, префикс для отображения.
+- Показ один раз при создании; восстановление невозможно — только пересоздание.
+- Scopes: `files:read`, `files:write`, `jobs:read`, `jobs:write`, `notifications:read`, `admin:*` (только admin-пользователь). Проверка scope на каждом эндпоинте; ключ наследует роль владельца, но не может превысить её.
+- `expires_at` опционален; отзыв немедленный; `last_used_at` обновляется батчингом (не на каждый запрос).
+- Заголовок: `Authorization: ApiKey dpk_...`. Ключи не работают для auth-эндпоинтов управления сессиями.
+
+## 8. WebSocket / SSE tickets
+
+- `POST /auth/ws-ticket` (авторизован) → одноразовый ticket (256 бит), TTL 30 с.
+- Хранение: Redis `SET ticket:<hash> user_id EX 30 NX`; погашение атомарно `GETDEL` (D-006). Эфемерные креденшалы — не критическое долговременное состояние, допустимо в Redis; при потере Redis клиент просто получает новый ticket.
+- Подключение `?ticket=`: валидация → привязка user_id/role → hello. Повторное использование → close 4002.
+- Ticket маскируется в access-логах Caddy/API (query-параметр `ticket` → `***`).
+- Reconnect: новый ticket; права перепроверяются при каждом подключении и подписке на канал.
+
+## 9. Rate Limiting
+
+Redis token-bucket (счётчики эфемерны; при потере Redis лимиты сбрасываются — приемлемо, блокировки перебора при этом в PG). Заголовки `X-RateLimit-*`, `Retry-After`.
+
+| Класс | Лимит (default) | Ключ |
+|-------|-----------------|------|
+| login | 5/мин | IP + username |
+| refresh | 30/мин | family/session |
+| ws-ticket | 10/мин | user |
+| API общее | 120/мин | principal (user/key) + IP для анонимных |
+| upload create | 10/мин | user |
+| job/batch create | 30/мин | user |
+| download | 4 одновременных стрима | user |
+| admin endpoints | 60/мин | principal |
+| SSE/WS connect | 10/мин | user |
+
+Превышение → 429 `rate_limited` + Retry-After + аудит при систематическом превышении. Лимиты — settings.
+
+## 10. Защита от перебора паролей
+
+- `users.failed_attempts` (PG — источник истины): после 5 неудач → `locked_until = now + 15 мин × 2^(n-5)`, cap 24 ч.
+- Успешный login сбрасывает счётчик. Lockout — аудит `auth.lockout` + уведомление.
+- Одинаковый ответ и тайминг для «нет пользователя» / «неверный пароль» (без enumerate); константное время проверки (dummy-hash при отсутствии пользователя).
+- Admin unlock: `POST /users/{id}/unlock`. Глобальный IP-лимит login (§9) против распределённого перебора.
+
+## 11. CORS
+
+- По умолчанию same-origin (frontend и API на одном хосте через Caddy) — CORS не требуется.
+- Для будущих отдельных origin — строгий allowlist в settings (`security.cors.allowed_origins`), methods GET/POST/PATCH/DELETE/OPTIONS, headers Authorization/Content-Type/Idempotency-Key/X-Requested-With, `allow_credentials=true` только для allowlisted origins. Wildcard `*` с credentials запрещён.
+- API-ключи (не-браузерные клиенты) CORS не касается.
+
+## 12. CSRF
+
+- Access JWT в заголовке Authorization (не cookie) → классический CSRF к API неприменим.
+- Cookie используется только для refresh (Path=/api/v1/auth): защита — **SameSite=Strict** + проверка `Origin/Referer` против allowlist + обязательный кастомный заголовок `X-Requested-With: dp` на refresh/logout/password (простые формы такой заголовок не отправят).
+- Login: JSON content-type + Origin-проверка (login CSRF).
+- State-changing GET запрещены (кроме безопасных чтений); download — GET, но без side-effects.
+
+## 13. Security Headers (Caddy, иллюстративно)
+
+```
+header {
+  Strict-Transport-Security "max-age=31536000; includeSubDomains"   # режим public
+  X-Content-Type-Options "nosniff"
+  Referrer-Policy "strict-origin-when-cross-origin"
+  Permissions-Policy "camera=(), microphone=(), geolocation=()"
+  Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://{host}; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  X-Frame-Options "DENY"
+  -Server
+}
+```
+
+- `style-src 'unsafe-inline'` — необходимость MUI/Emotion; компенсация: строгий script-src, отсутствие inline-скриптов.
+- Превью файлов (`/files/{id}/preview`): отдельная политика `Content-Disposition: inline` + `Content-Security-Policy: sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'` + рендер в iframe sandbox на клиенте; SVG — только после sanitization (FILE_SECURITY.md).
+- CSP отчётности в v1 нет (personal server); нарушение логируется клиентом в консоль.
+
+## 14. Управление секретами
+
+- Секреты: `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET`, `INTERNAL_HOOK_TOKEN`, bootstrap admin password, (optional) ONLYOFFICE JWT secret.
+- Хранение: `deploy/secrets/*.env` (chmod 600, gitignore) или docker secrets; в репозиторий не попадают; `.env.example` — только placeholders.
+- Ротация: JWT (kid grace), PG/Redis пароли (окно обслуживания), API keys (пересоздание), refresh (отзыв семейств). Процедура — DEPLOYMENT.md §8.
+- Логи: маскирование паролей, токенов, ticket, Authorization; structured logging с whitelist полей.
+
+## 15. Аудит (обязательные события)
+
+auth.login success/fail, auth.lockout, auth.refresh_reuse, password.change, apikey.create/revoke, session.revoke, file.download (батчинг), file.trash/restore/purge, file.move/rename, job.create/cancel/retry, plugin.install/activate/disable/update/uninstall, settings.update, user.create/update/unlock, backup.create/verify/restore, update.apply/rollback, admin.denied, scan.blocked.
+
+Запись: actor (user/api_key/system), action, target, result, ip, user_agent, request_id, payload (без секретов). Append-only (DATABASE.md §4). Запрос аудита — admin API.
+
+## 16. Изоляция процессов и контейнеров
+
+- Все контейнеры non-root где возможно; `no-new-privileges:true`, `cap_drop: ALL`, read-only rootfs (rw — только необходимые тома).
+- Worker-sandbox: отдельный процесс/uid, fs-jail, без сети (исключение ONLYOFFICE internal), rlimits/cgroups (RESOURCE_MANAGEMENT.md §5–6, PLUGIN_SDK.md §6).
+- API не исполняет код плагинов; конвертация не в HTTP-запросе.
+- PostgreSQL/Redis: пароли, только внутренняя сеть; Redis `requirepass` + protected-mode; PG `scram-sha-256`.
+
+## 17. Зависимости и образы
+
+- Пиннинг версий образов (digest) и зависимостей (lock-файлы); `latest` в production запрещён.
+- CI: `pip-audit` (Python), `npm audit` (frontend) — dev-инструменты безопасности (обоснование в DECISIONS D-025); критические уязвимости блокируют релиз.
+- Сканирование образов (trivy — optional dev-инструмент, предложен) на этапе 21/22.
+- Обновления инструментов конвертации (Ghostscript, LibreOffice и т.д.) — через UPDATE_MANAGEMENT.md с backup-first.
+
+## 18. Bootstrap и первый запуск
+
+1. Секреты сгенерированы (`openssl rand`), записаны в secrets.
+2. Миграции, каталоги хранилища, права.
+3. CLI bootstrap-admin (идемпотентно): первый admin, пароль из секрета/интерактивно; принудительная смена при первом login — рекомендована (settings).
+4. Регистрация закрыта; создание пользователей — admin API.
+5. Smoke-чеклист безопасности DEPLOYMENT.md §10.
+
+## 19. Чеклист приёмки безопасности (этап 21)
+
+- [ ] Порты PG/Redis/tusd/workers не доступны извне (тест сканирования).
+- [ ] TLS работает во всех заявленных режимах; HSTS где включён.
+- [ ] Argon2id параметры соответствуют; пароли не в логах.
+- [ ] Refresh rotation + reuse detection протестированы (включая параллельные запросы).
+- [ ] API key scopes: матрица доступа проверена автотестами (IDOR-негативные тесты).
+- [ ] WS ticket одноразовый, TTL, маскирование в логах.
+- [ ] Rate limits и lockout срабатывают; ответы без enumerate.
+- [ ] CORS/CSRF/headers проверены; CSP не ломает UI; preview sandbox.
+- [ ] Sandbox: попытка выхода за workdir/сеть блокируется и классифицируется.
+- [ ] Аудит покрывает §15; append-only права подтверждены.
+- [ ] pip-audit/npm audit без критических уязвимостей.

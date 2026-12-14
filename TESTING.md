@@ -14,7 +14,7 @@
 | Contract | pytest по OpenAPI | схема ответов, error envelope, пагинация, authz-матрица, IDOR-негативы |
 | Golden | pytest + корпус фикстур | каждая заявленная пара конвертации, QA-метрики, регрессия качества |
 | E2E | Playwright (+ @axe-core/playwright) | критические пользовательские потоки, a11y, визуальные снапшоты |
-| Load | locust (dev, D-025) | ресурсный профиль, очереди, большие файлы, стабильность |
+| Load | locust (dev, D-025) | адаптивный бюджет, очереди, большие файлы, стабильность |
 | Security | pytest + скрипты + pip-audit/npm audit | чеклист SECURITY.md §19, sandbox-нарушения, бомбы |
 | Chaos/Recovery | pytest + compose-сценарии | RECOVERY.md §9 |
 
@@ -86,7 +86,7 @@
 
 | Сценарий | Нагрузка | Цель |
 |----------|----------|------|
-| mixed steady | по профилю: office 2, pdf 2, ocr 1, image 2, text 2 параллельно, 30 мин | подтверждение базового профиля |
+| mixed steady | стартовые ориентиры concurrency (office 2, pdf 2, ocr 1, image 2, text 2) как верхний ориентир, 30 мин | подтверждение адаптивного бюджета и отсутствия двойного учёта |
 | office peak | 10 задач office подряд, большие docx/pptx | очередь, dispatch latency, PSI |
 | ocr heavy | 5 сканов 100+ страниц | timeout, RAM peak, очередь |
 | big files | pdf 1–2 GiB upload/download/convert | потоковость (RAM API/worker не растёт линейно), Range, disk |

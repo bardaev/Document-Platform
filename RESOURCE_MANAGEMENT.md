@@ -49,7 +49,7 @@
 
 | Ресурс | Защитное ограничение | Реакция |
 |--------|----------------------|---------|
-| RAM | системный резерв `host_memory_reserve` (pct + floor, адаптивно от обнаруженной памяти); бюджет ≤ доступная память окружения − резерв − headroom соседей | mem PSI full > порога → пауза запуска тяжёлых задач; OOM-защита |
+| RAM | системный резерв `host_memory_reserve` (pct + floor от memory_basis); бюджет = min(host/env/platform headroom) − прогноз роста активных задач (§3.1), без двойного вычета текущего потребления | mem PSI full > порога → пауза запуска тяжёлых задач; OOM-защита |
 | CPU | потолок платформы `cpu_usage_ceiling`/cpu.max; cpu.weight для уступки соседям | cpu PSI some > порога → снижение интенсивности запуска |
 | Disk (том хранилища) | `disk_free_reserve`: свободно ≥ max(floor, pct) для приёма; критический недостаток → block | block uploads/dispatch; emergency pause; безопасная очистка временных файлов |
 | Disk I/O | io.weight/io.max где доступно; io PSI | снижение дисковой активности при давлении |
@@ -79,26 +79,67 @@
 - Потолки Worker-контейнеров (memory.max/cpu.max/pids.max) задаются как защитные ceilings (§6), а не постоянное потребление. Overhead контейнера включает Worker-процесс, runner, буферы и пиковые вспомогательные процессы (veraPDF JRE `-Xmx512m` для office/pdf/ocr; restic `GOMEMLIMIT` для maintenance).
 - Прогноз потребления запускаемых задач берётся из истории (§9: peak/p95 по семействам); при недостатке статистики — консервативная оценка (не ниже защитного минимума инструмента).
 
-### 3.1 Динамический бюджет платформы (расчёт)
+### 3.1 Динамический бюджет платформы (расчёт RAM)
 
-Бюджет рассчитывает Resource Budget Manager (§16) periodically и при значимых изменениях нагрузки. Упрощённая формула (память):
+Бюджет рассчитывает Resource Budget Manager (§16) periodically и при значимых изменениях нагрузки/лимитов. Алгоритм **разделяет** лимиты, текущее потребление и доступную память и **не вычитает повторно** фактическое потребление, уже учтённое в метриках.
+
+#### Величины (все в байтах, если не указано иное)
+
+| # | Величина | Смысл | Источник |
+|---|----------|-------|----------|
+| 1 | `host_memory_total` (H_total) | физическая память хоста | MemTotal; внутри контейнера может быть неизвестна/недостоверна |
+| 2 | `host_memory_available` (H_avail) | доступная память хоста по системным метрикам; **уже отражает текущее потребление всех процессов** (включая инфраструктуру/Worker платформы) и reclaimable-кэш; это оценка, а не лимит | MemAvailable либо консервативная оценка |
+| 3 | `environment_memory_limit` (E_limit) | действующий лимит окружения/cgroup платформы (строжайший memory.max по цепи предков); `max`/отсутствует → неограничен (+∞) | cgroup memory.max |
+| 4 | `environment_memory_current` (E_current) | фактическое потребление окружения; **включает все процессы платформы внутри него** (инфраструктура + Worker + задачи) | cgroup memory.current |
+| 5 | `platform_memory_limit` (P_limit) | административный потолок Document Platform; `null` → auto (§13) | settings ceiling |
+| 6 | `platform_memory_current` (P_current) | фактическое потребление платформы; если родительская cgroup платформы == cgroup окружения, то P_current = E_current | сумма memory.current платформенных cgroup |
+| 7 | `host_memory_reserve` (R) | системный резерв = max(floor_bytes, pct × memory_basis); memory_basis = H_total если известен, иначе E_limit если ограничен, иначе консервативный fallback | settings reserve |
+| 8 | `neighbor_headroom` (N) | дополнительный запас под рост соседних приложений (режим-зависим); применяется на уровне хоста (соседи вне cgroup платформы) | режим + PSI/нагрузка соседей |
+| 9 | `active_jobs_growth_estimate` (G) | прогноз **дополнительного** роста памяти уже работающих задач, ещё не отражённого в current = Σ max(0, predicted_peak_i − current_i); из истории p95/peak; при отсутствии статистики — консервативная оценка | resource_usage_stats + Monitor |
+| 10 | `new_jobs_budget` (B) | безопасная ёмкость для **запуска новых** задач (сумма их прогнозов должна помещаться в B) | расчёт ниже |
+
+#### Алгоритм
 
 ```
-effective_mem   = min(environment_memory_max, host_MemAvailable)      # окружение, не весь хост
-reserve         = max(host_memory_reserve.floor, host_memory_reserve.pct × effective_mem)
-infra_measured  = фактическое потребление инфраструктурных процессов платформы (api/pg/redis/tusd/caddy/clamav/scheduler)
-active_measured = фактическое потребление активных Worker/задач
-neighbor_headroom = f(PSI memory/CPU, режим, нагрузка сторонних приложений)   # запас под соседей
-admin_ceiling   = min(platform_resource_ceiling.memory, memory_usage_ceiling × effective_mem)
+# Headroom каждого уровня — отдельное действующее ограничение.
+# Текущее потребление УЖЕ учтено в соответствующем показателе (H_avail / E_current / P_current).
+host_headroom     = H_avail − R − N          # только если H_avail достоверен; иначе консервативный fallback
+env_headroom      = E_limit − E_current      # только если E_limit ограничен (≠ max); иначе term пропускается (+∞)
+platform_headroom = P_limit − P_current      # только если P_limit ограничен; иначе term пропускается (+∞)
 
-budget_mem = clamp(effective_mem − reserve − infra_measured − active_measured − neighbor_headroom,
-                   0, admin_ceiling)
+capacity = min(применимые конечные headroom) # наиболее строгий действующий уровень
+B        = max(0, capacity − G)              # G вычитается ОДИН раз: будущий рост, не входящий в current
 ```
 
-- Бюджет — ёмкость для **запуска новых** задач (сумма их прогнозов), а не резервирование памяти. Свободная RAM не считается гарантированно доступной для немедленного использования: учитываются резерв, headroom соседей, прогноз роста сторонней нагрузки, гистерезис.
-- Аналогично рассчитываются CPU-бюджет (quota/weight + давление), I/O-бюджет (weight/max + io PSI), pids-бюджет.
-- Бюджет пересчитывается при изменении нагрузки/режима/состава активных задач; история изменений сохраняется (§12) и публикуется событием `system.budget_changed`.
-- Если метрики недоступны/недостоверны → консервативный бюджет + флаг `degraded_observability` (§15).
+Admission/dispatch: сумма прогнозов потребления запускаемых задач ≤ B; каждый прогноз ≤ per-job protective max (§3/§4). B — ёмкость для новых задач, а не резервирование памяти.
+
+#### Отсутствие двойного учёта (инвариант)
+
+- Инфраструктура и активные задачи **не вычитаются отдельно**: их потребление уже входит в `H_avail` (как часть общей загрузки хоста), в `E_current` и в `P_current`. Повторный вычет `infra_measured`/`active_measured` запрещён.
+- Единственная дополнительная вычетка — `G` (прогноз ещё не наступившего роста работающих задач), поскольку current-метрики отражают только текущее потребление.
+- `H_avail` и `E_limit` **не сравниваются напрямую** как «доступное vs лимит»: это разные величины (оценка свободной памяти хоста vs жёсткая граница cgroup). Каждая образует собственный headroom; итог ограничивается наиболее строгим применимым уровнем.
+
+#### Особые случаи
+
+- **`memory.max = max` / ограничение отсутствует:** E_limit = +∞, env_headroom пропускается; действуют host/platform уровни. Бюджет не становится неограниченным (остаются host_headroom, P_limit, protective caps).
+- **Отсутствие `MemAvailable`:** H_avail оценивается консервативно (MemFree + reclaimable − запас) либо host_headroom заменяется консервативным fallback; никогда не принимать H_total за доступную память; `degraded_observability`.
+- **Недоступность части cgroup-метрик:** недостающий term заменяется консервативным fallback (не +∞); бюджет **не увеличивается** из-за отсутствия данных; `degraded_observability`.
+- **Контейнер/VM:** используются ограничения окружения, а не всего хоста; E_limit связывает; H_total может быть известен, но не считается доступным целиком; discovery flag `virtualized`.
+- **Родительские cgroup со более строгими лимитами:** E_limit = min(memory.max по цепи предков); если платформа делит cgroup с siblings, учитывается headroom общего предка (его current может включать siblings) — консервативно.
+- **`memory.high` vs `memory.max`:** memory.max — жёсткая граница (OOM внутри cgroup, не всего хоста); memory.high — мягкий порог throttling/reclaim. capacity считается по max; приближение current к high → раннее снижение запуска новых задач (без принудительной остановки работающих).
+- **Административный потолок `null`:** auto-поведение §13 (P_limit = E_limit если ограничен; иначе H_total − R − N если H_total известен; иначе консервативный fallback cap). Бюджет никогда не ∞.
+- **Отсутствие статистики потребления задач:** G и прогнозы новых задач консервативны (per-job protective max как верхняя оценка; G = Σ protective_max работающих × factor); бюджет не завышается.
+- **Изменение лимитов во время работы:** re-discovery + пересчёт бюджета; гистерезис; новый более строгий лимит соблюдается немедленно; если current > новый лимит → пауза dispatch + alert (работающие завершаются либо protective OOM-изоляция).
+- **Перезапуск Resource Budget Manager:** консервативный старт из persisted settings/samples (последний бюджет × safety factor), затем адаптация; dispatch gating сохранён; бюджет не завышается.
+
+#### Защитное поведение при недостоверных метриках
+
+Консервативный fallback; бюджет **не увеличивается** на основании недостоверных данных; флаг `degraded_observability`; защитные максимумы не нарушаются; причина ограничения отображается в UI (System Resources). Режимы (adaptive/performance/conservative) меняют R/N/G-factor/пороги, но не отменяют protective caps и не делают бюджет неограниченным.
+
+#### Прочие ресурсы и пересчёт
+
+- Аналогично по уровням рассчитываются CPU-бюджет (quota/weight + давление), I/O-бюджет (weight/max + io PSI), pids-бюджет; текущее потребление не вычитается повторно.
+- Бюджет пересчитывается при изменении нагрузки/режима/состава активных задач/лимитов; история изменений сохраняется (§12) и публикуется событием `system.budget_changed`.
 
 ## 4. Лимиты отдельных задач (уровень 3, защитные)
 
@@ -257,12 +298,27 @@ ClamAV (2 GB) и резерв ОС учитываются в динамичес�
 | resource_monitor_interval | `resources.monitor_interval_s` | 5 | s 1–60 |
 | recovery_hysteresis | `resources.recovery_hysteresis_s` | 300 | s 0–3600 |
 | manual_pause_dispatch | `resources.manual_pause` | false | bool |
+| conservative fallback | `resources.fallback.min_budget_bytes` | безопасный минимум (напр. 512 MiB) | bytes ≥0 |
 
 Сохранённые существующие ключи: `resources.admission.queue_depth_cap` (500), `resources.isolation.mode` (auto), `security.clamav.mode` (required), `security.verapdf.enabled` (true), `quota.user_bytes`.
 
 **Устарели (заменены adaptive-моделью, не используются как обязательные):** `resources.profile` (пресеты 64gb/32gb/16gb), фиксированные `resources.family.*.concurrency` как константы, `resources.optional_pressure`. Исторические значения сохранены в §10 как ориентиры. Значения по умолчанию **не предполагают 64 GB**; все RAM-зависимые default выражены как pct/floor/auto.
 
 Изменение — admin API + валидация диапазонов + аудит + событие. Protective per-job максимумы нельзя ослабить ниже безопасного минимума инструмента без ADR.
+
+#### Поведение `null = auto` (конкретное; операции с null в формуле запрещены)
+
+Каждое null разрешается в конечное значение **до** вычисления бюджета (§3.1):
+
+- `resources.ceiling.memory_bytes = null` → P_limit = E_limit если ограничен; иначе (H_total − R − N) если H_total известен; иначе консервативный fallback cap (`resources.fallback.min_budget_bytes`) + `degraded_observability`. Никогда не ∞.
+- `resources.ceiling.memory_pct = null` → процентный потолок не применяется; если задан — P_limit = min(bytes_or_auto, pct × memory_basis). `memory_basis` = H_total если известен, иначе E_limit если ограничен, иначе консервативная оценка.
+- `resources.ceiling.cpu_quota = null` → quota = environment cpu.max если ограничен; иначе available_cores × period (с пониженным cpu.weight для уступки соседям); при недоступности метрик — консервативный fallback (напр. 1 ядро) + degraded.
+- `resources.ceiling.cpu_pct = null` → дополнительный процентный потолок не применяется (уступка через cpu.weight + pressure-gating); если задан — quota ≤ pct × available_cores.
+- `resources.ceiling.io_weight = null` → io.weight = пониженный default платформы (уступка соседям); io.max = environment io.max если ограничен.
+- `resources.ceiling.pids = null` → pids.max = environment pids.max если ограничен; иначе безопасный default (напр. 512 для платформы).
+- `resources.per_worker.<family>.concurrency_cap = null` → верхний ориентир = стартовая оценка §3; фактическая параллельность динамическая (§8).
+- `resources.per_worker.<family>.memory_max_bytes/cpu_quota = null` → ceiling = environment/parent limit если ограничен; иначе консервативный fallback от discovery.
+- Недостоверные/недоступные метрики при auto → консервативный fallback, бюджет не увеличивается, `degraded_observability`, причина в UI.
 
 ## 14. Resource Discovery
 
@@ -276,7 +332,7 @@ ClamAV (2 GB) и резерв ОС учитываются в динамичес�
 - текущие ограничения Docker и systemd **собственного окружения платформы** (read-only);
 - наличие swap.
 
-**Если платформа внутри контейнера/VM — не считать все ресурсы физического хоста доступными:** effective = min(host, environment limits). Результат: `DiscoveredResources{host_totals, environment_limits, effective_available, capabilities, confidence}`; кэшируется, обновляется при изменении окружения. Недоступные метрики → confidence↓ + консервативный fallback.
+**Если платформа внутри контейнера/VM — не считать все ресурсы физического хоста доступными:** используются ограничения окружения (строжайший memory.max/cpu.max по цепи предков), а не хостовые totals. Результат Discovery — величины для §3.1: `host_memory_total`, `host_memory_available`, `environment_memory_limit` (effective, с учётом предков; `max`/отсутствует → unbounded), `environment_memory_current`, `platform_memory_limit` (admin/auto), `platform_memory_current`, доступные CPU/ядра, файловые системы/свободное место, возможности контроллеров (cpu/memory/io/pids), swap, флаги `virtualized`/`degraded_observability`/`confidence`. Кэшируется, обновляется при изменении окружения/лимитов. Недоступные метрики → confidence↓ + консервативный fallback (бюджет не увеличивается).
 
 ## 15. Resource Monitor
 
@@ -286,9 +342,9 @@ Fallback: при недоступности PSI/части метрик — ко
 
 ## 16. Resource Budget Manager
 
-Рассчитывает динамический безопасный бюджет (§3.1) с учётом: физических и доступных ресурсов; ограничений родительских cgroups; текущей нагрузки ОС; нагрузки сторонних приложений; системного резерва; инфраструктурных процессов платформы; потребления активных Worker; прогнозируемого потребления запускаемых задач; выбранного режима; административных ограничений.
+Рассчитывает динамический безопасный бюджет по алгоритму §3.1: раздельные host/env/platform headroom, capacity = min применимых конечных уровней, вычет только прогноза ещё не наступившего роста активных задач (G). Учитывает: физические и доступные ресурсы; ограничения родительских cgroup (строжайшие по цепи предков); текущую нагрузку ОС и сторонних приложений; системный резерв; прогнозируемое потребление запускаемых задач; выбранный режим; административные ограничения (null разрешается в конечное значение до расчёта, §13). **Фактическое потребление инфраструктуры и активных задач повторно не вычитается** — оно уже учтено в MemAvailable / memory.current соответствующего уровня.
 
-Не считает всё свободное пространство RAM гарантированно доступным для немедленного использования. Публикует `DynamicBudget{mem,cpu,io,pids,per_family_targets,reason,confidence,ts}`, историю (§12) и событие `system.budget_changed`. При перезапуске восстанавливает безопасное состояние из persisted samples/settings (консервативный старт, затем адаптация).
+Не считает всё свободное пространство RAM гарантированно доступным для немедленного использования. Публикует `DynamicBudget{mem,cpu,io,pids,per_family_targets,reason,confidence,ts}`, историю (§12) и событие `system.budget_changed`. При перезапуске — консервативный старт из persisted settings/samples (последний бюджет × safety factor), затем адаптация; dispatch gating сохранён; бюджет не завышается. При недостоверных/недоступных метриках — консервативный fallback, `degraded_observability`, бюджет не увеличивается, protective maxima не нарушаются, причина ограничения в UI.
 
 ## 17. Защита других приложений («хороший сосед») и её границы
 

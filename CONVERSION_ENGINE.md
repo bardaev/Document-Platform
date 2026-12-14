@@ -157,7 +157,7 @@ ONLYOFFICE Docs Community Edition, conversion API (`/converter`): POST с фай
 
 | Риск | Мера |
 |------|------|
-| Старт LibreOffice 1–3 с/задачу | профиль 2 concurrency; будущий пул — отдельный ADR после нагрузки |
+| Старт LibreOffice 1–3 с/задачу | стартовый ориентир concurrency 2 (динамическая, D-042); будущий пул — отдельный ADR после нагрузки |
 | Потеря форматирования | visual regression SSIM + font check; fidelity_first по умолчанию; отчёт предупреждений |
 | Отсутствующие шрифты | набор шрифтов в образе (DejaVu, Liberation, Noto); pdffonts-контроль; предупреждение при подстановке |
 | Memory spike (большие xlsx/pptx) | rlimit AS 4 GB, kill группы, transient retry с backoff; per-family size cap |

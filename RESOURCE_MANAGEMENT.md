@@ -1,6 +1,6 @@
 # RESOURCE_MANAGEMENT.md — Adaptive Resource Management
 
-Версия: 2.0 (ЭТАП 0, ревизия Adaptive Resource Management, 2026-12-14, D-042). Принцип Resource-aware.
+Версия: 2.0 (ЭТАП 0, ревизия Adaptive Resource Management, 2026-12-14, D-042; follow-up 2 — согласование cgroup memory.max/memory.current). Принцип Resource-aware.
 
 **Модель:** динамическое адаптивное управление ресурсами. Document Platform не резервирует фиксированную долю RAM/CPU и не использует фиксированное число одновременных задач как обязательное. Платформа обнаруживает доступные ресурсы и фактическую нагрузку, рассчитывает безопасный динамический бюджет, использует свободную ёмкость когда сервер не занят, снижает интенсивность запуска новых задач при росте общей нагрузки и восстанавливает параллельность после нормализации. Приоритет — стабильность всей системы над скоростью конвертации.
 
@@ -81,7 +81,7 @@
 
 ### 3.1 Динамический бюджет платформы (расчёт RAM)
 
-Бюджет рассчитывает Resource Budget Manager (§16) periodically и при значимых изменениях нагрузки/лимитов. Алгоритм **разделяет** лимиты, текущее потребление и доступную память и **не вычитает повторно** фактическое потребление, уже учтённое в метриках.
+Бюджет рассчитывает Resource Budget Manager (§16) periodically и при значимых изменениях нагрузки/лимитов. Алгоритм **разделяет** лимиты, текущее потребление и доступную память, **не вычитает повторно** фактическое потребление, уже учтённое в метриках, и **не смешивает scopes разных cgroup** (лимит и current всегда одной cgroup).
 
 #### Величины (все в байтах, если не указано иное)
 
@@ -89,10 +89,10 @@
 |---|----------|-------|----------|
 | 1 | `host_memory_total` (H_total) | физическая память хоста | MemTotal; внутри контейнера может быть неизвестна/недостоверна |
 | 2 | `host_memory_available` (H_avail) | доступная память хоста по системным метрикам; **уже отражает текущее потребление всех процессов** (включая инфраструктуру/Worker платформы) и reclaimable-кэш; это оценка, а не лимит | MemAvailable либо консервативная оценка |
-| 3 | `environment_memory_limit` (E_limit) | действующий лимит окружения/cgroup платформы (строжайший memory.max по цепи предков); `max`/отсутствует → неограничен (+∞) | cgroup memory.max |
-| 4 | `environment_memory_current` (E_current) | фактическое потребление окружения; **включает все процессы платформы внутри него** (инфраструктура + Worker + задачи) | cgroup memory.current |
-| 5 | `platform_memory_limit` (P_limit) | административный потолок Document Platform; `null` → auto (§13) | settings ceiling |
-| 6 | `platform_memory_current` (P_current) | фактическое потребление платформы; если родительская cgroup платформы == cgroup окружения, то P_current = E_current | сумма memory.current платформенных cgroup |
+| 3 | `environment_memory_limit` (E_limit) | эффективный лимит окружения: min конечных `memory.max` по применимой цепи cgroup (корневая cgroup платформы + предки). Используется для `memory_basis` и диагностики; **в формуле headroom не используется как пара с единственным current** — env_headroom считается по каждой cgroup отдельно (алгоритм ниже). `max`/отсутствует на всех уровнях → неограничен (+∞) | cgroup memory.max цепи |
+| 4 | `environment_memory_current` (E_current(c)) | фактическое потребление **каждой** cgroup c применимой цепи; всегда сопоставляется с `memory.max` **той же** cgroup. Current предка включает платформу, sibling-контейнеры и прочих вложенных потребителей | cgroup memory.current каждого уровня цепи |
+| 5 | `platform_memory_limit` (P_limit) | административный потолок Document Platform (собственный scope платформы); `null` → auto (§13) | settings ceiling |
+| 6 | `platform_memory_current` (P_current) | фактическое потребление платформы: `memory.current` корневой cgroup платформы (включает инфраструктуру + Worker + задачи); сопоставляется только с потолком, заданным для собственного scope платформы. Если корневая cgroup платформы входит в цепь окружения, её headroom уже учтён в env_headroom — повторного учёта нет. Без единой корневой cgroup (fallback без делегирования) — сумма memory.current платформенных cgroup | memory.current корневой cgroup платформы |
 | 7 | `host_memory_reserve` (R) | системный резерв = max(floor_bytes, pct × memory_basis); memory_basis = H_total если известен, иначе E_limit если ограничен, иначе консервативный fallback | settings reserve |
 | 8 | `neighbor_headroom` (N) | дополнительный запас под рост соседних приложений (режим-зависим); применяется на уровне хоста (соседи вне cgroup платформы) | режим + PSI/нагрузка соседей |
 | 9 | `active_jobs_growth_estimate` (G) | прогноз **дополнительного** роста памяти уже работающих задач, ещё не отражённого в current = Σ max(0, predicted_peak_i − current_i); из истории p95/peak; при отсутствии статистики — консервативная оценка | resource_usage_stats + Monitor |
@@ -102,10 +102,20 @@
 
 ```
 # Headroom каждого уровня — отдельное действующее ограничение.
-# Текущее потребление УЖЕ учтено в соответствующем показателе (H_avail / E_current / P_current).
-host_headroom     = H_avail − R − N          # только если H_avail достоверен; иначе консервативный fallback
-env_headroom      = E_limit − E_current      # только если E_limit ограничен (≠ max); иначе term пропускается (+∞)
-platform_headroom = P_limit − P_current      # только если P_limit ограничен; иначе term пропускается (+∞)
+# Текущее потребление УЖЕ учтено в соответствующем показателе (H_avail / memory.current_c / P_current).
+host_headroom = H_avail − R − N              # только если H_avail достоверен; иначе консервативный fallback
+
+# Цепь окружения: корневая cgroup платформы + все применимые предки.
+# Для каждой cgroup c с конечным memory.max лимит и current берутся из ОДНОЙ И ТОЙ ЖЕ cgroup:
+headroom_c    = max(0, memory.max_c − memory.current_c)
+env_headroom  = min(headroom_c)              # по всем cgroup цепи с конечным лимитом;
+                                             # уровни с memory.max = max/отсутствует не участвуют;
+                                             # при недоступном memory.current_c headroom_c = 0
+                                             # (консервативный fallback) + degraded_observability
+
+platform_headroom = P_limit − P_current      # только если P_limit конечен; обе величины — собственного
+                                             # scope платформы; null=auto разрешается по §13 до расчёта;
+                                             # подстановка родительского лимита вместо P_limit запрещена
 
 capacity = min(применимые конечные headroom) # наиболее строгий действующий уровень
 B        = max(0, capacity − G)              # G вычитается ОДИН раз: будущий рост, не входящий в current
@@ -113,23 +123,28 @@ B        = max(0, capacity − G)              # G вычитается ОДИН
 
 Admission/dispatch: сумма прогнозов потребления запускаемых задач ≤ B; каждый прогноз ≤ per-job protective max (§3/§4). B — ёмкость для новых задач, а не резервирование памяти.
 
-#### Отсутствие двойного учёта (инвариант)
+#### Отсутствие двойного учёта и смешения scopes (инварианты)
 
-- Инфраструктура и активные задачи **не вычитаются отдельно**: их потребление уже входит в `H_avail` (как часть общей загрузки хоста), в `E_current` и в `P_current`. Повторный вычет `infra_measured`/`active_measured` запрещён.
+- Инфраструктура и активные задачи **не вычитаются отдельно**: их потребление уже входит в `H_avail` (как часть общей загрузки хоста), в `memory.current` соответствующих cgroup и в `P_current`. Повторный вычет `infra_measured`/`active_measured` запрещён.
 - Единственная дополнительная вычетка — `G` (прогноз ещё не наступившего роста работающих задач), поскольку current-метрики отражают только текущее потребление.
+- **`memory.max` и `memory.current` всегда берутся из одной и той же cgroup.** Вычитать `memory.current` дочерней cgroup из `memory.max` родительской **запрещено**: при наличии sibling-контейнеров это завышает свободную память. Потребление siblings учитывается через `memory.current` общего предка.
+- Если наиболее строгий лимит установлен у родителя, связывающим является headroom именно этого родителя (его max − его current), а не current дочерней cgroup.
 - `H_avail` и `E_limit` **не сравниваются напрямую** как «доступное vs лимит»: это разные величины (оценка свободной памяти хоста vs жёсткая граница cgroup). Каждая образует собственный headroom; итог ограничивается наиболее строгим применимым уровнем.
+- `platform_headroom` считается только в собственном scope платформы: административный потолок P_limit (или auto-потолок собственной cgroup платформы, §13) минус P_current той же платформенной cgroup. Смешивать родительский абсолютный лимит с current платформы запрещено.
 
 #### Особые случаи
 
-- **`memory.max = max` / ограничение отсутствует:** E_limit = +∞, env_headroom пропускается; действуют host/platform уровни. Бюджет не становится неограниченным (остаются host_headroom, P_limit, protective caps).
+- **`memory.max = max` / ограничение отсутствует на уровне:** этот уровень не участвует в min env_headroom; действуют остальные уровни цепи, host/platform уровни и protective caps. Если неограничены все уровни, env term пропускается. Бюджет не становится неограниченным (остаются host_headroom, P_limit, protective caps, fallback).
 - **Отсутствие `MemAvailable`:** H_avail оценивается консервативно (MemFree + reclaimable − запас) либо host_headroom заменяется консервативным fallback; никогда не принимать H_total за доступную память; `degraded_observability`.
-- **Недоступность части cgroup-метрик:** недостающий term заменяется консервативным fallback (не +∞); бюджет **не увеличивается** из-за отсутствия данных; `degraded_observability`.
-- **Контейнер/VM:** используются ограничения окружения, а не всего хоста; E_limit связывает; H_total может быть известен, но не считается доступным целиком; discovery flag `virtualized`.
-- **Родительские cgroup со более строгими лимитами:** E_limit = min(memory.max по цепи предков); если платформа делит cgroup с siblings, учитывается headroom общего предка (его current может включать siblings) — консервативно.
+- **Недоступность части cgroup-метрик:** недостающий term заменяется консервативным fallback (не +∞); бюджет **не увеличивается** из-за отсутствия данных; `degraded_observability`. Если `memory.current` недоступен у cgroup с конечным `memory.max`, подставлять current дочерней cgroup **запрещено**: headroom этого уровня принимается за 0 (консервативный worst-case), запуск новых задач гейтится до восстановления метрик; работающие задачи не останавливаются; событие + `degraded_observability`.
+- **Контейнер/VM:** используются ограничения окружения, а не всего хоста; H_total может быть известен, но не считается доступным целиком; discovery flag `virtualized`. Если часть цепи предков вне наблюдаемого namespace (`cgroupns=private`), применяется наблюдаемая часть цепи; внешние лимиты не считаются отсутствующими — защиту обеспечивают host-метрики (H_avail отражает общую загрузку хоста) и консервативный fallback; `confidence`↓ / `degraded_observability`.
+- **Родительские cgroup и siblings:** env_headroom = min headroom по всем уровням цепи с конечным лимитом, каждый уровень считается по собственным max/current; связывающим является уровень с наименьшим headroom (не обязательно с наименьшим лимитом). Если строжайший лимит у родителя — связывает headroom родителя (его current включает потребление sibling-контейнеров); если лимит ребёнка строже, связывающий уровень определяется min headroom (сценарии A/C). Сценарии B/C/E (§18).
+- **Изменение потребления siblings:** `memory.current` предков обновляется Monitor каждый интервал; рост потребления siblings уменьшает headroom предка → env_headroom и запуск новых задач снижаются; при снижении бюджет восстанавливается с гистерезисом (`recovery_hysteresis`). Изменение лимитов/топологии предков — re-discovery (§14). Сценарий F (§18).
+- **Платформа без единой корневой cgroup (fallback без делегирования):** P_current = сумма memory.current платформенных cgroup; применимая цепь — объединение цепей предков этих cgroup (общие предки учитываются один раз в min); административный P_limit применяется к суммарному потреблению платформы; правило парности max/current одного уровня сохраняется.
 - **`memory.high` vs `memory.max`:** memory.max — жёсткая граница (OOM внутри cgroup, не всего хоста); memory.high — мягкий порог throttling/reclaim. capacity считается по max; приближение current к high → раннее снижение запуска новых задач (без принудительной остановки работающих).
-- **Административный потолок `null`:** auto-поведение §13 (P_limit = E_limit если ограничен; иначе H_total − R − N если H_total известен; иначе консервативный fallback cap). Бюджет никогда не ∞.
+- **Административный потолок `null`:** auto-поведение §13: P_limit = конечный memory.max **собственной** корневой cgroup платформы (в паре с P_current той же cgroup); если собственная cgroup платформы неограничена — platform term пропускается (ограничения предков уже учтены в env_headroom по их собственным max/current). Подставлять родительский абсолютный лимит как P_limit с вычетом только P_current запрещено. Ограниченность бюджета обеспечивают host-уровень или консервативный fallback cap. Бюджет никогда не ∞.
 - **Отсутствие статистики потребления задач:** G и прогнозы новых задач консервативны (per-job protective max как верхняя оценка; G = Σ protective_max работающих × factor); бюджет не завышается.
-- **Изменение лимитов во время работы:** re-discovery + пересчёт бюджета; гистерезис; новый более строгий лимит соблюдается немедленно; если current > новый лимит → пауза dispatch + alert (работающие завершаются либо protective OOM-изоляция).
+- **Изменение лимитов/потребления во время работы:** re-discovery + пересчёт бюджета (включая изменение лимитов и current предков, рост/снижение sibling usage); гистерезис; новый более строгий лимит соблюдается немедленно; если current > новый лимит → пауза dispatch + alert (работающие завершаются либо protective OOM-изоляция).
 - **Перезапуск Resource Budget Manager:** консервативный старт из persisted settings/samples (последний бюджет × safety factor), затем адаптация; dispatch gating сохранён; бюджет не завышается.
 
 #### Защитное поведение при недостоверных метриках
@@ -263,7 +278,7 @@ ClamAV (2 GB) и резерв ОС учитываются в динамичес�
 ## 11. Измерения и нагрузочная проверка (этап 21)
 
 - Метрики на задачу: peak RSS (memory.peak), p95 RAM, CPU time, длительность p50/p95, disk I/O, размер work; отдельно peak veraPDF/restic.
-- Проверка **динамического распределения** под различной нагрузкой (сценарии §18): простой → минимум потребления; одна задача → запуск; много задач → рост параллельности в пределах бюджета; сторонняя нагрузка → снижение запуска; исчезновение нагрузки → восстановление; CPU/memory/io pressure → реакции; disk critical → block; OOM задачи → изоляция; потолок платформы → очередь; перезапуск Resource Manager → безопасное состояние; недоступность PSI → fallback; разные RAM/CPU; работа внутри ограниченного контейнера; неизменность ограничений сторонних сервисов.
+- Проверка **динамического распределения** под различной нагрузкой (сценарии §18): простой → минимум потребления; одна задача → запуск; много задач → рост параллельности в пределах бюджета; сторонняя нагрузка → снижение запуска; исчезновение нагрузки → восстановление; CPU/memory/io pressure → реакции; disk critical → block; OOM задачи → изоляция; потолок платформы → очередь; перезапуск Resource Manager → безопасное состояние; недоступность PSI → fallback; разные RAM/CPU; работа внутри ограниченного контейнера; неизменность ограничений сторонних сервисов; корректность cgroup-headroom (сценарии A–H: парность max/current одной cgroup, min по цепи предков, siblings, fallback при недоступном current, неограниченные уровни, platform ceiling null/admin).
 - Критерии: 0 OOM хоста/платформы при защитных лимитах; per-job OOM изолирован; бюджет сходится с фактическим потреблением; соседние приложения не деградируют при изоляции на уровне ОС; восстановление после пика без вмешательства; защитные лимиты не нарушены ни в одном режиме.
 - Результат: уточнённые protective caps/оценки/пороги в settings + отчёт; изменение защитных максимумов — ADR. Исторический профиль 64 GB не «подтверждается как конфигурация», а используется как тестовый ориентир.
 
@@ -308,41 +323,43 @@ ClamAV (2 GB) и резерв ОС учитываются в динамичес�
 
 #### Поведение `null = auto` (конкретное; операции с null в формуле запрещены)
 
-Каждое null разрешается в конечное значение **до** вычисления бюджета (§3.1):
+Каждое null разрешается в конечное значение либо в явное правило «term не применяется» **до** вычисления бюджета (§3.1):
 
-- `resources.ceiling.memory_bytes = null` → P_limit = E_limit если ограничен; иначе (H_total − R − N) если H_total известен; иначе консервативный fallback cap (`resources.fallback.min_budget_bytes`) + `degraded_observability`. Никогда не ∞.
-- `resources.ceiling.memory_pct = null` → процентный потолок не применяется; если задан — P_limit = min(bytes_or_auto, pct × memory_basis). `memory_basis` = H_total если известен, иначе E_limit если ограничен, иначе консервативная оценка.
+- `resources.ceiling.memory_bytes = null` → auto: P_limit = конечный `memory.max` **собственной** корневой cgroup платформы (в паре с P_current той же cgroup). Если собственная cgroup платформы неограничена — platform level не добавляет отдельный headroom term (term пропускается): все конечные лимиты предков уже учтены в env_headroom по каждой cgroup отдельно, включая siblings. **Подставлять родительский абсолютный лимит как P_limit с вычетом только P_current запрещено** — это смешение scopes, завышающее headroom при наличии siblings. Ограниченность бюджета: host_headroom если H_avail достоверен; иначе консервативный fallback cap (`resources.fallback.min_budget_bytes`) + `degraded_observability`. Никогда не ∞.
+- `resources.ceiling.memory_pct = null` → процентный потолок не применяется; если задан — P_limit = min(bytes_or_auto, pct × memory_basis); результирующий потолок применяется к собственному scope платформы и сопоставляется с P_current той же cgroup. `memory_basis` = H_total если известен, иначе E_limit если ограничен, иначе консервативная оценка.
 - `resources.ceiling.cpu_quota = null` → quota = environment cpu.max если ограничен; иначе available_cores × period (с пониженным cpu.weight для уступки соседям); при недоступности метрик — консервативный fallback (напр. 1 ядро) + degraded.
 - `resources.ceiling.cpu_pct = null` → дополнительный процентный потолок не применяется (уступка через cpu.weight + pressure-gating); если задан — quota ≤ pct × available_cores.
 - `resources.ceiling.io_weight = null` → io.weight = пониженный default платформы (уступка соседям); io.max = environment io.max если ограничен.
 - `resources.ceiling.pids = null` → pids.max = environment pids.max если ограничен; иначе безопасный default (напр. 512 для платформы).
 - `resources.per_worker.<family>.concurrency_cap = null` → верхний ориентир = стартовая оценка §3; фактическая параллельность динамическая (§8).
-- `resources.per_worker.<family>.memory_max_bytes/cpu_quota = null` → ceiling = environment/parent limit если ограничен; иначе консервативный fallback от discovery.
+- `resources.per_worker.<family>.memory_max_bytes/cpu_quota = null` → защитный ceiling = лимит собственного контейнера/родительской cgroup если ограничен; иначе консервативный fallback от discovery. Это protective cap Worker, а не отдельный headroom term бюджета: ограничения окружения уже учтены в env_headroom (§3.1), повторного учёта нет.
 - Недостоверные/недоступные метрики при auto → консервативный fallback, бюджет не увеличивается, `degraded_observability`, причина в UI.
+
+**Scope `platform_headroom`:** если P_limit задан администратором (или разрешён из собственной cgroup платформы), platform_headroom = P_limit − P_current, где P_current — memory.current корневой cgroup платформы, того же scope, для которого задан потолок. Если лимит окружения находится у родителя и родитель содержит sibling-контейнеры, ограничение родителя обеспечивается через env_headroom (max родителя − current родителя), а не через platform_headroom. Если административный P_limit шире эффективного ограничения окружения, capacity ограничивается env_headroom через min — текущее потребление не вычитается повторно.
 
 ## 14. Resource Discovery
 
 Определяет (с учётом окружения, не только физического хоста):
 - количество CPU и доступные CPU (nproc, affinity, cpuset);
 - физическую и доступную RAM (MemTotal/MemAvailable);
-- ограничения cgroups (memory.max/current, cpu.max, cpuset) и **доступную память внутри родительской cgroup**;
+- ограничения cgroups: для каждого уровня применимой цепи (корневая cgroup платформы + предки) — парные `memory.max`/`memory.current` **одной и той же** cgroup, cpu.max, cpuset; headroom каждого уровня с конечным лимитом (потребление siblings учитывается через current предка);
 - файловые системы и свободное место (statvfs);
 - доступность cgroups v2 и контроллеров (cpu/memory/io/pids);
 - возможности контроля CPU/RAM/I/O/processes;
 - текущие ограничения Docker и systemd **собственного окружения платформы** (read-only);
 - наличие swap.
 
-**Если платформа внутри контейнера/VM — не считать все ресурсы физического хоста доступными:** используются ограничения окружения (строжайший memory.max/cpu.max по цепи предков), а не хостовые totals. Результат Discovery — величины для §3.1: `host_memory_total`, `host_memory_available`, `environment_memory_limit` (effective, с учётом предков; `max`/отсутствует → unbounded), `environment_memory_current`, `platform_memory_limit` (admin/auto), `platform_memory_current`, доступные CPU/ядра, файловые системы/свободное место, возможности контроллеров (cpu/memory/io/pids), swap, флаги `virtualized`/`degraded_observability`/`confidence`. Кэшируется, обновляется при изменении окружения/лимитов. Недоступные метрики → confidence↓ + консервативный fallback (бюджет не увеличивается).
+**Если платформа внутри контейнера/VM — не считать все ресурсы физического хоста доступными:** используются ограничения окружения (применимая цепь cgroup, строжайший memory.max/cpu.max), а не хостовые totals. Результат Discovery — величины для §3.1: `host_memory_total`, `host_memory_available`, применимая цепь cgroup с парными `memory.max`/`memory.current` каждого уровня (одна и та же cgroup), производный `environment_memory_limit` (min конечных лимитов; `max`/отсутствует на всех уровнях → unbounded), `platform_memory_limit` (admin/auto), `platform_memory_current` (корневая cgroup платформы), доступные CPU/ядра, файловые системы/свободное место, возможности контроллеров (cpu/memory/io/pids), swap, флаги `virtualized`/`degraded_observability`/`confidence`. Топология цепи и лимиты кэшируются и переобнаруживаются при изменении окружения/лимитов; `memory.current` каждого уровня (включая предков с siblings) обновляется Monitor каждый интервал — рост потребления siblings сразу уменьшает env_headroom. Недоступные метрики → confidence↓ + консервативный fallback (бюджет не увеличивается; current ребёнка не подставляется вместо current родителя).
 
 ## 15. Resource Monitor
 
-Постоянно собирает (`resource_monitor_interval`): общую загрузку CPU; загрузку CPU платформы (cgroup cpu.stat); доступную RAM; memory/CPU/I/O pressure (PSI some/full avg10/60); swap usage и активность; свободное место; disk I/O (io.stat); количество процессов (pids.current); активные задачи; очередь; потребление Worker и отдельных задач (memory.current/peak, cpu.stat). Использует PSI, cgroups v2 и системные метрики где доступно.
+Постоянно собирает (`resource_monitor_interval`): общую загрузку CPU; загрузку CPU платформы (cgroup cpu.stat); доступную RAM; memory/CPU/I/O pressure (PSI some/full avg10/60); swap usage и активность; свободное место; disk I/O (io.stat); количество процессов (pids.current); активные задачи; очередь; потребление Worker и отдельных задач (memory.current/peak, cpu.stat); `memory.current` каждого уровня применимой цепи cgroup, включая предков (рост потребления siblings виден через current предка и сразу уменьшает env_headroom, §3.1). Использует PSI, cgroups v2 и системные метрики где доступно.
 
 Fallback: при недоступности PSI/части метрик — консервативные оценки, флаг `degraded_observability`, событие; UI честно отражает неполноту. Мониторинг **не является гарантией** защиты соседей (§17).
 
 ## 16. Resource Budget Manager
 
-Рассчитывает динамический безопасный бюджет по алгоритму §3.1: раздельные host/env/platform headroom, capacity = min применимых конечных уровней, вычет только прогноза ещё не наступившего роста активных задач (G). Учитывает: физические и доступные ресурсы; ограничения родительских cgroup (строжайшие по цепи предков); текущую нагрузку ОС и сторонних приложений; системный резерв; прогнозируемое потребление запускаемых задач; выбранный режим; административные ограничения (null разрешается в конечное значение до расчёта, §13). **Фактическое потребление инфраструктуры и активных задач повторно не вычитается** — оно уже учтено в MemAvailable / memory.current соответствующего уровня.
+Рассчитывает динамический безопасный бюджет по алгоритму §3.1: раздельные host/env/platform headroom; env_headroom = min headroom по уровням применимой цепи cgroup с конечным лимитом, где headroom каждого уровня считается по `memory.max` и `memory.current` **одной и той же** cgroup (потребление siblings учитывается через current предка; смешивать лимит родителя с current ребёнка запрещено); capacity = min применимых конечных уровней; вычет только прогноза ещё не наступившего роста активных задач (G). Учитывает: физические и доступные ресурсы; ограничения родительских cgroup и их текущее потребление (поуровнево, re-discovery при изменениях); текущую нагрузку ОС и сторонних приложений; системный резерв; прогнозируемое потребление запускаемых задач; выбранный режим; административные ограничения (null разрешается в конечное значение либо явное «term не применяется» до расчёта, §13; родительский абсолютный лимит не подставляется как platform ceiling). **Фактическое потребление инфраструктуры и активных задач повторно не вычитается** — оно уже учтено в MemAvailable / memory.current соответствующей cgroup.
 
 Не считает всё свободное пространство RAM гарантированно доступным для немедленного использования. Публикует `DynamicBudget{mem,cpu,io,pids,per_family_targets,reason,confidence,ts}`, историю (§12) и событие `system.budget_changed`. При перезапуске — консервативный старт из persisted settings/samples (последний бюджет × safety factor), затем адаптация; dispatch gating сохранён; бюджет не завышается. При недостоверных/недоступных метриках — консервативный fallback, `degraded_observability`, бюджет не увеличивается, protective maxima не нарушаются, причина ограничения в UI.
 
@@ -377,5 +394,18 @@ Fallback: при недоступности PSI/части метрик — ко
 13. Работа на серверах с разной RAM и количеством CPU.
 14. Работа внутри контейнера с ограниченными ресурсами.
 15. Проверка, что платформа не изменяет ограничения сторонних сервисов.
+
+**Сценарии корректности cgroup-headroom (A–H; проверка парности scopes §3.1, follow-up 2):**
+
+16. **Сценарий A — родительская cgroup с соседями:** parent `memory.max = 16 GiB`, `memory.current = 12 GiB` (включает siblings); дочерняя cgroup Document Platform `memory.max = 12 GiB`, `memory.current = 4 GiB`. Parent headroom = 4 GiB, child headroom = 8 GiB; итоговый env_headroom = **4 GiB**, а не 8 GiB и не 16 − 4 = 12 GiB.
+17. **Сценарий B — лимит родителя строже лимита ребёнка:** parent max = 8 GiB / current = 6 GiB (headroom 2 GiB); child max = 12 GiB / current = 4 GiB (headroom 8 GiB). Выбирается parent headroom, рассчитанный по **parent current** (2 GiB), а не 8 − 4.
+18. **Сценарий C — лимит ребёнка строже лимита родителя:** parent max = 16 GiB / current = 6 GiB (headroom 10 GiB); child max = 8 GiB / current = 4 GiB (headroom 4 GiB). Выбирается child headroom, рассчитанный по **child current** (4 GiB).
+19. **Сценарий D — отсутствует parent memory.current:** parent max = 16 GiB, current недоступен; child max = 12 GiB / current = 4 GiB. Подставлять child current вместо parent current запрещено; parent headroom = 0 (консервативный fallback), env_headroom = 0, запуск новых задач гейтится, `degraded_observability`; бюджет не увеличивается; после восстановления метрик — пересчёт.
+20. **Сценарий E — несколько уровней предков:** grandparent max = 32 GiB / current = 20 GiB (headroom 12 GiB); parent max = 16 GiB / current = 12 GiB (headroom 4 GiB); child max = 12 GiB / current = 4 GiB (headroom 8 GiB). env_headroom = min(12, 4, 8) = **4 GiB**; каждый уровень использует собственный current.
+21. **Сценарий F — изменение sibling usage:** условия сценария A; рост sibling (parent current 12 → 15 GiB) уменьшает parent headroom до 1 GiB → запуск новых задач платформы ограничивается; снижение sibling usage (parent current 15 → 10 GiB) восстанавливает бюджет с учётом гистерезиса (`recovery_hysteresis`), не мгновенно.
+22. **Сценарий G — cgroup без memory.max:** parent `memory.max = max` (неограничен), current = 12 GiB; child max = 12 GiB / current = 4 GiB. Неограниченный уровень исключается из min; env_headroom = 8 GiB; остальные защитные ограничения (host/platform/per-job) сохраняются; бюджет не становится неограниченным.
+23. **Сценарий H — platform ceiling и null=auto:** условия сценария A (parent max 16 / current 12 GiB, siblings; child max 12 / current 4 GiB). (а) `resources.ceiling.memory_bytes = null`, собственная cgroup платформы неограничена: platform term пропускается, capacity ограничена parent headroom 4 GiB (и host-уровнем); величина 16 − 4 не вычисляется. (б) Административный P_limit = 10 GiB, P_current = 4 GiB: platform_headroom = 6 GiB; capacity = min(4, 6, host_headroom) = 4 GiB. (в) `null`, собственная cgroup платформы max = 10 GiB / current = 4 GiB: P_limit = 10 GiB в паре с P_current той же cgroup, platform_headroom = 6 GiB, capacity = min(4, 6, host_headroom) = 4 GiB; смешения scopes нет.
+
+Сценарии 16–23 (A–H) обязательны: unit — табличный расчёт бюджета с синтетическими cgroup-метриками; integration/load — динамика siblings и fallback (TESTING.md §9.1).
 
 Дополнительно: режимы adaptive/performance/conservative меняют поведение без нарушения защитных лимитов; manual_pause/resume; anti-starvation; прогноз не отменяет protective caps.

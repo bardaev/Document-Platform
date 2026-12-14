@@ -30,7 +30,7 @@
 ## 3. Unit-тесты (правила)
 
 - Каждый модуль: публичный интерфейс покрыт; внешние зависимости — моки/фейки (FS — tmp_path, БД — in-memory fake или test-PG для репозиториев).
-- Обязательные наборы: state machine задач (все переходы + запретные), идемпотентность создания, backoff/классы ошибок, admission-решения (включая wait/queued при нехватке ресурсов), Dynamic Scheduler-регулирование и Resource Budget Manager (PSI-сценарии таблично, режимы adaptive/performance/conservative, anti-starvation, fallback при недоступных метриках), QA verdict-логика, сигнатуры MIME, sanitize имён, retention/GC-логика, refresh rotation/reuse, rate-limit/lockout.
+- Обязательные наборы: state machine задач (все переходы + запретные), идемпотентность создания, backoff/классы ошибок, admission-решения (включая wait/queued при нехватке ресурсов), Dynamic Scheduler-регулирование и Resource Budget Manager (PSI-сценарии таблично, режимы adaptive/performance/conservative, anti-starvation, fallback при недоступных метриках, корректность cgroup-headroom — сценарии A–H RESOURCE §18 таблично: парность max/current одной cgroup, min по цепи предков, siblings, fallback при недоступном parent current, неограниченные уровни, platform ceiling null/admin), QA verdict-логика, сигнатуры MIME, sanitize имён, retention/GC-логика, refresh rotation/reuse, rate-limit/lockout.
 - Покрытие (line): ядро (jobs, storage, events, auth, resources, file_security, quality) ≥ 85%; backend суммарно ≥ 80%; frontend shared/ui ≥ 80%. Gate в CI.
 - Тесты детерминированы: время/uuid/random — инжектируемые clock/id-провайдеры.
 
@@ -93,10 +93,26 @@
 | batch 100 | 100 items continue | агрегация, справедливость, дренирование |
 | stability | mixed 2 ч | утечки памяти, рост очередей, lease expirations |
 | upload storm | 20 параллельных tus-загрузок | admission, staging, rate limits |
+| sibling pressure | рост/снижение потребления sibling-контейнера в общей родительской cgroup | env_headroom уменьшается/восстанавливается, dispatch gating, гистерезис восстановления (сценарий F) |
 
 Метрики: peak RSS (cgroup memory.peak), p50/p95 длительности, dispatch latency, queue depth, PSI, OOM-kill count, ошибки.
 
-**Критерии подтверждения адаптивной модели (D-042)**: 0 OOM хоста/платформы при защитных лимитах; per-job OOM изолирован; p95 в soft timeout; PSI в порогах; динамический бюджет сходится с фактическим потреблением; очередь дренируется; восстановление после пика без вмешательства; соседние приложения не деградируют при OS-изоляции; protective caps не нарушены ни в одном режиме. Обязательные сценарии — RESOURCE_MANAGEMENT.md §18 (15 сценариев: простой/одна задача/много задач/сторонняя нагрузка/исчезновение нагрузки/CPU pressure/memory pressure/disk critical/OOM задачи/потолок платформы/перезапуск Resource Manager/недоступность PSI/разные RAM-CPU/ограниченный контейнер/неизменность ограничений соседей). Результат — уточнённые protective caps/оценки/пороги в settings + ADR + отчёт; исторический профиль 64 GB используется как тестовый ориентир, не как обязательная конфигурация.
+**Критерии подтверждения адаптивной модели (D-042)**: 0 OOM хоста/платформы при защитных лимитах; per-job OOM изолирован; p95 в soft timeout; PSI в порогах; динамический бюджет сходится с фактическим потреблением; очередь дренируется; восстановление после пика без вмешательства; соседние приложения не деградируют при OS-изоляции; protective caps не нарушены ни в одном режиме. Обязательные сценарии — RESOURCE_MANAGEMENT.md §18 (23 сценария: простой/одна задача/много задач/сторонняя нагрузка/исчезновение нагрузки/CPU pressure/memory pressure/disk critical/OOM задачи/потолок платформы/перезапуск Resource Manager/недоступность PSI/разные RAM-CPU/ограниченный контейнер/неизменность ограничений соседей + сценарии A–H корректности cgroup-headroom, §9.1). Результат — уточнённые protective caps/оценки/пороги в settings + ADR + отчёт; исторический профиль 64 GB используется как тестовый ориентир, не как обязательная конфигурация.
+
+### 9.1 Сценарии корректности cgroup-headroom (A–H, D-042 follow-up 2)
+
+Обязательны для Resource Budget Manager: unit — табличный расчёт бюджета с синтетическими cgroup-метриками (детерминированные провайдеры метрик); F и H — дополнительно integration/load. Канонические определения — RESOURCE_MANAGEMENT.md §18 (сценарии 16–23). Во всех сценариях `memory.max` и `memory.current` сопоставляются в пределах **одной и той же** cgroup; вычитать current ребёнка из max родителя запрещено; отсутствие метрик не увеличивает бюджет.
+
+| Сценарий | Условия | Ожидаемый результат |
+|----------|---------|---------------------|
+| A — родительская cgroup с соседями | parent: max 16 GiB / current 12 GiB (включает siblings); child платформы: max 12 GiB / current 4 GiB | parent headroom 4 GiB, child headroom 8 GiB; env_headroom = 4 GiB (не 8 GiB и не 16 − 4 = 12 GiB) |
+| B — лимит родителя строже | parent: max 8 / current 6 GiB; child: max 12 / current 4 GiB | env_headroom = 2 GiB по паре родителя (8 − 6), не 8 − 4 |
+| C — лимит ребёнка строже | parent: max 16 / current 6 GiB; child: max 8 / current 4 GiB | env_headroom = 4 GiB по паре ребёнка (8 − 4) |
+| D — отсутствует parent current | parent: max 16 GiB, current недоступен; child: max 12 / current 4 GiB | подстановка child current запрещена; parent headroom = 0 (консервативный fallback), запуск новых задач гейтится, degraded_observability, бюджет не увеличивается; пересчёт после восстановления метрик |
+| E — несколько уровней предков | grandparent: max 32 / current 20; parent: max 16 / current 12; child: max 12 / current 4 (GiB) | env_headroom = min(12, 4, 8) = 4 GiB; каждый уровень использует собственный current |
+| F — динамика sibling usage | условия A; parent current 12 → 15 → 10 GiB | headroom 4 → 1 GiB: запуск новых задач ограничивается; при снижении — восстановление с гистерезисом (recovery_hysteresis), не мгновенно |
+| G — уровень без memory.max | parent: max = max (неограничен), current 12 GiB; child: max 12 / current 4 GiB | неограниченный уровень исключён из min; env_headroom = 8 GiB; остальные защитные ограничения (host/platform/per-job) сохранены |
+| H — platform ceiling / null=auto | условия A; (а) ceiling.memory_bytes = null, собственная cgroup платформы неограничена; (б) admin P_limit 10 GiB, P_current 4 GiB; (в) null + собственная cgroup платформы max 10 / current 4 GiB | (а) platform term пропущен, capacity ограничена parent headroom 4 GiB (и host-уровнем), без 16 − 4; (б) platform_headroom = 6 GiB, capacity = min(4, 6, host_headroom) = 4 GiB; (в) P_limit = 10 GiB в паре с P_current той же cgroup, platform_headroom = 6 GiB, capacity = 4 GiB, смешения scopes нет |
 
 ## 10. Security-тесты
 
@@ -134,4 +150,4 @@ Flaky-политика: тест помечается flaky → карантин
 
 ## 14. Соответствие этапам
 
-Обязательные тесты каждого этапа перечислены в IMPLEMENTATION_PLAN.md (раздел «Обязательные тесты»); данный документ задаёт общие правила и инфраструктуру. Этап 21 консолидирует: полный golden, load-подтверждение адаптивной модели (D-042, 15 сценариев RESOURCE_MANAGEMENT.md §18), security-чеклист (HSTS-only-public, ClamAV fail-closed), chaos (включая clamd/offsite outage и pressure-сценарии), local + offsite restore drill, e2e+a11y.
+Обязательные тесты каждого этапа перечислены в IMPLEMENTATION_PLAN.md (раздел «Обязательные тесты»); данный документ задаёт общие правила и инфраструктуру. Этап 21 консолидирует: полный golden, load-подтверждение адаптивной модели (D-042, 23 сценария RESOURCE_MANAGEMENT.md §18, включая A–H корректности cgroup-headroom, §9.1), security-чеклист (HSTS-only-public, ClamAV fail-closed), chaos (включая clamd/offsite outage и pressure-сценарии), local + offsite restore drill, e2e+a11y.

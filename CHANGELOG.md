@@ -13,6 +13,20 @@
 - Этап 1: репозиторий и инфраструктура (каркас monorepo, образы, compose, CI) — после подтверждения этапа 0.
 - Этапы 2–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.0.4] - 2026-12-14
+
+### Fixed — ЭТАП 0: D-042 follow-up 2 (согласование cgroup memory.max / memory.current)
+- **RESOURCE_MANAGEMENT.md §3.1:** устранена неоднозначность, при которой лимит окружения брался от родительской cgroup, а current — от дочерней (завышение свободной памяти при sibling-контейнерах). env_headroom теперь = min headroom по всем cgroup применимой цепи (корневая cgroup платформы + предки) с конечным memory.max: `headroom_c = max(0, memory.max_c − memory.current_c)`, лимит и current всегда **одной и той же** cgroup. Вычитать current ребёнка из max родителя запрещено; потребление siblings учитывается через current общего предка. E_limit сохранён как эффективный min конечных лимитов для memory_basis/диагностики, но не используется в формуле как пара с единственным current.
+- **Особые случаи:** уровень с memory.max = max/отсутствует исключается из min (остальные защиты действуют); parent memory.current недоступен → child current не подставляется, headroom уровня = 0 (консервативный fallback), запуск новых задач гейтится, degraded_observability, бюджет не увеличивается; несколько уровней предков — min по всем с собственным current каждого; изменение sibling usage — уменьшение/восстановление headroom с гистерезисом; изменение лимитов/топологии предков — re-discovery; контейнер/VM с частично наблюдаемой цепью (cgroupns=private) — host-метрики + консервативный fallback, confidence↓; платформа без единой корневой cgroup (fallback) — сумма current платформенных cgroup, объединение цепей предков.
+- **§13 platform ceiling / null=auto:** административный P_limit сопоставляется с P_current собственной cgroup платформы; `resources.ceiling.memory_bytes = null` разрешается в конечный memory.max собственной cgroup платформы, а при неограниченной собственной cgroup platform term пропускается (ограничения предков уже учтены в env_headroom). Подставлять родительский абсолютный лимит как platform ceiling с вычетом только platform current запрещено. per_worker ceilings уточнены как protective caps, не headroom terms бюджета. Ограниченность бюджета сохранена (host-уровень / fallback cap), никогда не ∞.
+- **§14/§16:** Discovery выдаёт парные memory.max/memory.current каждого уровня цепи, re-discovery при изменении лимитов/топологии, current обновляется Monitor каждый интервал (включая предков с siblings); Budget Manager считает env_headroom поуровнево без смешения scopes, null разрешается до расчёта.
+- **Тестовые сценарии:** RESOURCE §18 расширен до 23 (добавлены 16–23 / A–H): A — родительская cgroup с соседями (16/12 против 12/4 GiB → env_headroom 4 GiB, не 8); B — лимит родителя строже; C — лимит ребёнка строже; D — отсутствует parent current (fallback, degraded_observability); E — несколько уровней предков; F — динамика sibling usage (gating + гистерезис); G — уровень без memory.max; H — platform ceiling null/admin без смешения scopes. TESTING.md §3 (unit таблично), §9 (load sibling pressure), новая §9.1 (таблица A–H), §14; IMPLEMENTATION_PLAN.md этап 21 — счётчик синхронизирован (23 сценария).
+- **DECISIONS.md:** уточнение D-042 follow-up 2 оформлено явно (строка «Уточнение (follow-up 2)» + журнал §5); тела и история D-042/D-040 сохранены; 42 ADR без изменений.
+- **Проверка двойного учёта:** G вычитается один раз; инфраструктура/активные задачи отдельно не вычитаются (уже в MemAvailable/memory.current); ни одна формула не смешивает лимит родителя с current ребёнка; platform_headroom не смешивает административный ceiling с current другого scope; недоступные метрики не увеличивают бюджет.
+
+### Notes
+- Программная реализация, Docker Compose реализация, миграции не создавались; изменены только Markdown-документы; этап 1 не начат. Стек, 12 принципов, API-контракты, Modular Monolith, нумерация 23 этапов, защитные ограничения сохранены; новых обязательных технологий не введено.
+
 ## [0.0.3] - 2026-12-14
 
 ### Fixed — ЭТАП 0: D-042 follow-up (алгоритм бюджета RAM и остаточные формулировки)

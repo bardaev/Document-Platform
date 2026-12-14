@@ -1,0 +1,44 @@
+# Test profile override (D-037): isolated project name, tmp storage root,
+# smaller limits, no restart policy. Storage root prepared by
+# deploy/scripts/prepare-storage.sh --root /tmp/dp-test-storage (unprivileged mode).
+name: document-platform-test
+
+services:
+  caddy:
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.25"
+
+  api:
+    restart: "no"
+    environment:
+      DP_ENVIRONMENT: test
+      DP_LOG_LEVEL: INFO
+    volumes:
+      - /tmp/dp-test-storage/logs:/srv/document-platform/logs
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+
+  postgres:
+    restart: "no"
+    environment:
+      POSTGRES_DB: document_platform_test
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+
+  redis:
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.25"

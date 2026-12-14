@@ -34,6 +34,8 @@ graph LR
 
 ## Этап 1 — Репозиторий и инфраструктура
 
+**Статус: COMPLETE (2026-12-14, ветка `stage/1-repo-infra`).** Критерии приёмки выполнены и проверены локально: сервисы стартуют в правильном порядке (health-условия, все healthy), readiness работает (честные pending_checks), секреты не в git (gitleaks «no leaks» + .gitignore-тесты), образы запиннены (digest + lock-файлы + манифест инструментов). Обязательные тесты: smoke compose ✓, изоляция портов ✓ (снаружи только 80/443), линтеры/typecheck ✓. Отчёт — CHANGELOG [0.1.0]. Оговорка: workflow CI подготовлен и все его проверки выполнены локально; прогон на GitHub Actions — после публикации ветки (ожидает подтверждения). Системный `storage-init` на хосте требует явного sudo (скрипт проверен в безопасном tmp-каталоге).
+
 - **Цель:** каркас monorepo, образы, compose-окружения, CI-скелет.
 - **Задачи:** структура репозитория (ARCHITECTURE.md §8); backend-каркас FastAPI (health/readyz, config, logging, telemetry-заготовка); worker-образ с пиннингованными инструментами конвертации; frontend-каркас Vite; compose dev/test-profile (internal-сеть, только caddy публикуется); Caddyfile-каркас; secrets-механизм + .env.example; скрипт подготовки каталогов /srv/document-platform; Makefile; CI (lint ruff/eslint, typecheck mypy/tsc, unit-заготовки); .gitignore/AGENTS-соблюдение.
 - **Зависимости:** этап 0 принят.

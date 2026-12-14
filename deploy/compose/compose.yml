@@ -1,0 +1,164 @@
+# Document Platform — base compose (stage 1 infrastructure core).
+#
+# Stage 1 services: caddy (only public entry), api (skeleton), postgres, redis.
+# Deferred to their stages (documented in DEPLOYMENT.md §3):
+#   tusd (stage 4), workers/scheduler (stage 6), clamav (stage 3/20),
+#   onlyoffice/otel-collector (optional profiles, stages 17/20).
+# The worker IMAGE is built at stage 1 but not run as a service yet.
+#
+# Secrets are files under deploy/secrets (gitignored), never compose variables.
+# Only caddy publishes host ports (80/443). internal network has no egress.
+
+name: document-platform
+
+services:
+  caddy:
+    image: caddy:2.10-alpine@sha256:d8c17a862962def15cde69863a3a463f25a2664942eafd7bdbf050e9c3116b83
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ../Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../caddy/routes.caddy:/etc/caddy/routes.caddy:ro
+      - ../../frontend/dist:/srv/www:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - edge
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:80/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+
+  api:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    image: document-platform/api:0.1.0
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    env_file:
+      - ../secrets/app.env
+    environment:
+      DP_ENVIRONMENT: ${DP_ENVIRONMENT:-dev}
+      DP_LOG_LEVEL: ${DP_LOG_LEVEL:-INFO}
+      DP_STORAGE_ROOT: /srv/document-platform
+      DP_OTEL_ENABLED: ${DP_OTEL_ENABLED:-false}
+    volumes:
+      - ${DP_STORAGE_ROOT:-/srv/document-platform}/logs:/srv/document-platform/logs
+    networks:
+      - edge
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3); sys.exit(0 if r.status==200 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+
+  postgres:
+    image: postgres:17-alpine@sha256:a47ffc115cc828d446c940effea9911ff81d845434449b821e260fbeab6bbf11
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_password
+      POSTGRES_DB: ${POSTGRES_DB:-document_platform}
+    secrets:
+      - pg_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal
+    restart: unless-stopped
+    # Official image entrypoint drops root->postgres via su-exec; no-new-privileges
+    # and cap_drop ALL would break that. Hardened custom image is a stage 22 item.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ${POSTGRES_DB:-document_platform}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+
+  redis:
+    image: redis:7.4-alpine@sha256:e4ee3e03ce8f75471f40937a7c6b2b0e500390b6812fcdf5cb32c01295ded446
+    command:
+      - sh
+      - -c
+      - redis-server --requirepass "$$(cat /run/secrets/redis_password)" --appendonly yes --appendfsync everysec --maxmemory 256mb --maxmemory-policy noeviction
+    secrets:
+      - redis_password
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal
+    restart: unless-stopped
+    # Same su-exec entrypoint note as postgres.
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+
+networks:
+  edge: {}
+  internal:
+    internal: true
+
+volumes:
+  postgres_data: {}
+  redis_data: {}
+  caddy_data: {}
+  caddy_config: {}
+
+secrets:
+  pg_password:
+    file: ../secrets/pg_password
+  redis_password:
+    file: ../secrets/redis_password

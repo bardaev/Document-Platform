@@ -1,0 +1,44 @@
+# --- secrets / env (never commit real secrets) ---
+.env
+.env.*
+!.env.example
+deploy/secrets/*
+!deploy/secrets/README.md
+!deploy/secrets/*.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# --- python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+*.egg-info/
+
+# --- node / frontend ---
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+npm-debug.log*
+
+# --- local data / logs / tmp ---
+/srv/
+logs/
+*.log
+backups/
+tmp/
+.tmp/
+
+# --- editors / OS ---
+.idea/
+.vscode/
+.DS_Store

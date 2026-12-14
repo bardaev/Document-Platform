@@ -413,7 +413,7 @@ CREATE INDEX ix_samples_ts ON resource_samples(ts);
 
 ```sql
 CREATE TABLE settings (
-    key        text PRIMARY KEY,                   -- 'resources.profile.office.concurrency', 'security.clamav.required', ...
+    key        text PRIMARY KEY,                   -- 'resources.profile.office.concurrency', 'security.clamav.mode', 'security.verapdf.enabled', ...
     value      jsonb NOT NULL,
     updated_by uuid REFERENCES users(id),
     updated_at timestamptz NOT NULL DEFAULT now()
@@ -494,7 +494,7 @@ CREATE INDEX ix_backups_kind ON backups(kind, started_at DESC);
 
 1. Миграции `upgrade head`.
 2. CLI `bootstrap-admin`: создаёт первого admin (имя/пароль из env или интерактивно; пароль — Argon2id), идемпотентно.
-3. Defaults settings: ресурсный профиль 64 GB (RESOURCE_MANAGEMENT.md §8), retention, security-политики, quality-пороги.
+3. Defaults settings: ресурсный профиль 64 GB (RESOURCE_MANAGEMENT.md §3/§13), retention, security-политики (clamav.mode=required, verapdf.enabled=true), offsite-репозиторий, quality-пороги.
 4. Регистрация встроенных плагинов из `plugins/` (версии запиннены; активация — явная, этап 10+).
 5. Проверка каталогов хранилища и прав (этап 1/3).
 

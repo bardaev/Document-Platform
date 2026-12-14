@@ -38,7 +38,7 @@
 | 3 | pages | pdfinfo / mutool info | страницы > 0; pages_out == pages_in (office/pdf) иначе warn |
 | 4 | text_layer | pdftotext | для editable/ocr: извлекаемый текст присутствует |
 | 5 | fonts | pdffonts | embedding; список подстановок |
-| 6 | pdfa | veraPDF (optional) / qpdf --json + output intent | для archival/pdfa-целей |
+| 6 | pdfa | veraPDF (целевой) / qpdf --json + output intent | для archival/pdfa-целей; без veraPDF — warn pdfa_unverified |
 | 7 | visual_regression | MuPDF raster + ImageMagick SSIM | §3 |
 | 8 | ocr_confidence | tesseract TSV | средняя уверенность распознавания |
 | 9 | editable_structure | zip/XML инспекция | styles.xml, заголовки/таблицы для docx |
@@ -74,7 +74,7 @@
 
 ### 4.2 PDF/A
 - Генерация: OCRmyPDF `--output-type pdfa-2b` (Ghostscript — транзитивная зависимость).
-- Валидация: **veraPDF** (optional компонент, D-014, требует подтверждения Q-004). Без veraPDF: структурная эвристика (output intent, embedded fonts, отсутствие JS/шифрования по qpdf --json) → максимум `warn` с флагом `pdfa_unverified`. Заявлять «PDF/A валиден» без veraPDF запрещено.
+- Валидация: **veraPDF** включён в целевую конфигурацию optional-компонентов (D-014, Q-004 решён). Если валидатор недоступен/не установлен: структурная эвристика (output intent, embedded fonts, отсутствие JS/шифрования по qpdf --json) → максимум `warn` с флагом `pdfa_unverified`; система честно сообщает, что соответствие PDF/A не подтверждено. Заявлять «PDF/A валиден» без veraPDF запрещено.
 
 ### 4.3 OCR
 tesseract TSV: средняя confidence по словам; ≥ 80 pass, 60–80 warn, < 60 fail (для ocr-пар). Пустой текстовый слой при заявленном OCR → fail. Языки: rus+eng default, расширяемо settings.
@@ -128,6 +128,7 @@ qa.visual.thresholds = {fidelity_first: {pass: 0.92, fail: 0.85}, editable: {pas
                         archival: {pass: 0.92, fail: 0.85}, compact: {warn: 0.70}}
 qa.ocr.confidence = {pass: 80, fail: 60}
 qa.fonts.archival_require_embedded = true
+qa.pdfa.verapdf_enabled = true        # целевой валидатор; при недоступности — warn pdfa_unverified
 qa.timeout_fraction = 0.2
 qa.diff_retention_days = 30
 ```

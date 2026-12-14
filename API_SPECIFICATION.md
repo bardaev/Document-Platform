@@ -65,7 +65,7 @@
 | 422 | `quality_failed` | Результат не прошёл QA (вердикт fail) |
 | 429 | `rate_limited` | Превышен лимит; заголовок `Retry-After` |
 | 429 | `quota_exceeded` | Квота пользователя (место/активные задачи) |
-| 503 | `admission_rejected` | Перегрузка/нет ресурсов; `Retry-After` |
+| 503 | `admission_rejected` | Перегрузка/нет ресурсов; недоступность clamd в required-режиме (fail-closed); `Retry-After` |
 | 503 | `service_unavailable` | Зависимость недоступна (БД/Redis) |
 | 500 | `internal` | Внутренняя ошибка (request_id для диагностики) |
 
@@ -156,7 +156,7 @@ Download: чанки 8 MiB, один Range за запрос (multipart ranges �
 
 Hooks tusd → внутренние эндпоинты API (не публичные, только docker-сеть):
 
-- `pre-create`: проверка JWT/API-key, Admission (quota, size cap, disk), создание `upload_sessions`, возврат разрешённых metadata. Отказ → tusd отдаёт 4xx клиенту.
+- `pre-create`: проверка JWT/API-key, Admission (quota, size cap, disk, доступность clamd в required-режиме), создание `upload_sessions`, возврат разрешённых metadata. Отказ → tusd отдаёт 4xx клиенту.
 - `post-receive`: обновление offset (throttle).
 - `post-finish`: потоковый SHA256, promote staging → quarantine, `files(status=quarantined)` + outbox `file.scan` (одна транзакция), постановка scan-задачи через relay.
 - `post-terminate`: отмена сессии, очистка staging.

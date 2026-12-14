@@ -76,7 +76,7 @@ Sandbox (детали PLUGIN_SDK.md §6, RESOURCE_MANAGEMENT.md §6): отдел
 
 ### 5.2 ONLYOFFICE (office, необязательный адаптер, D-018)
 
-ONLYOFFICE Docs Community Edition, conversion API (`/converter`): POST с файлом (внутренняя сеть), асинхронный результат. Используется только как альтернативный движок office-пар по явному `options.engine="onlyoffice"` или политике профиля.
+ONLYOFFICE Docs Community Edition, conversion API (`/converter`): POST с файлом (внутренняя сеть), асинхронный результат. Используется только как альтернативный движок office-пар по явному `options.engine="onlyoffice"` или политике профиля. Адаптер выключен по умолчанию и активируется только после отдельного подтверждения лицензии и условий использования (Q-003/D-018).
 - Ограничения CE: лицензия AGPL, лимит одновременных соединений (20) — учитывается в concurrency адаптера (1 задача, отдельный семафор).
 - Health-check адаптера; при недоступности Router откатывается к LibreOffice (если пара поддержана) с пометкой в плане.
 - Адаптер — единственный sandbox с доступом к внутренней сети (адрес documentserver), наружу — запрещён.
@@ -107,7 +107,7 @@ ONLYOFFICE Docs Community Edition, conversion API (`/converter`): POST с фай
 - Ghostscript — транзитивная зависимость OCRmyPDF (PDF/A output); фиксируется в образе.
 - Tesseract напрямую: image → txt/tsv (confidence для QA).
 - Таймауты 1800/3600 с; лимит 6 GB; concurrency 1 (профиль 64 GB). `--jobs` внутри задачи ограничивается 2 (не множить процессы сверх лимита).
-- PDF/A: output-type pdfa-2b; валидация veraPDF (optional, D-014) — без него verdict не может быть pass для archival-проверки PDF/A (максимум warn с пометкой «не валидировано»).
+- PDF/A: output-type pdfa-2b; валидация veraPDF (включён в целевую конфигурацию, D-014/Q-004) — при недоступности валидатора verdict не может быть pass для archival-проверки PDF/A (максимум warn с пометкой «не валидировано»).
 
 ### 5.8 libvips + ImageMagick (image, обязательный)
 
@@ -131,7 +131,7 @@ ONLYOFFICE Docs Community Edition, conversion API (`/converter`): POST с фай
 | pdf | pdf → pdf (linearize/compress/rotate/split/merge/encrypt/decrypt) | qpdf/MuPDF | 13 |
 | pdf | pdf → png, jpeg, tiff (постранично, dpi) | MuPDF/Poppler | 13 |
 | pdf | pdf → txt | Poppler | 13 |
-| pdf | pdf → pdf/a-2b | OCRmyPDF/Ghostscript (+veraPDF optional) | 13/16 |
+| pdf | pdf → pdf/a-2b | OCRmyPDF/Ghostscript (+veraPDF валидация) | 13/16 |
 | text | md, rst, html, txt, latex, epub, docx ↔ md/html/docx/epub/txt/rst | Pandoc | 14 |
 | text | md/html → pdf (через html+LibreOffice) | Pandoc+LibreOffice | 14 |
 | image | jpeg, png, webp, tiff, gif, bmp ↔ jpeg, png, webp, tiff (+resize/rotate/optimize) | libvips/ImageMagick | 15 |

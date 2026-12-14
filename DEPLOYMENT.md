@@ -1,6 +1,6 @@
 # DEPLOYMENT.md — Развёртывание
 
-Версия: 1.0 (ЭТАП 0). Инфраструктура создаётся на этапах 1 и 22; конфигурации ниже — **иллюстративные спецификации**, не рабочие файлы. Принцип: единственный публичный вход — Caddy; всё остальное изолировано.
+Версия: 1.1 (ЭТАП 0, уточнения 2026-12-14). Инфраструктура создаётся на этапах 1 и 22; конфигурации ниже — **иллюстративные спецификации**, не рабочие файлы. Принцип: единственный публичный вход — Caddy; всё остальное изолировано. Целевой TLS-режим — public+ACME (Q-001); ClamAV включён (Q-006); offsite-бэкап обязателен (Q-005/D-041).
 
 ---
 
@@ -10,20 +10,20 @@
 |----------|---------|-------------------------------|
 | ОС | Linux x86_64, ядро ≥ 5.13 | Debian 12 / Ubuntu 24.04 LTS |
 | cgroups | **v2 unified** (`systemd.unified_cgroup_hierarchy=1`) | v2 + delegation для per-task изоляции |
-| CPU | 4 ядра | 8 ядер / 16 потоков |
-| RAM | 16 GB (урезанный профиль) | 64 GB (профиль RESOURCE_MANAGEMENT.md §3) |
+| CPU | 4 ядра | 8 ядер / 16 потоков (предварительно; фактические — при развёртывании, Q-007) |
+| RAM | 16 GB (урезанный профиль) | 64 GB (предварительный расчётный профиль, RESOURCE_MANAGEMENT.md §3) |
 | Disk (хранилище) | 100 GB SSD | отдельный том SSD/NVMe под `/srv/document-platform`, ext4/XFS |
-| Disk (бэкапы) | отдельный том/раздел | ≥ 2× объём objects (retention + hardlinks экономят) |
+| Disk (бэкапы) | отдельный том/раздел | ≥ 2× объём objects; **отдельный физический диск/NAS для уровня 2 + удалённое хранилище для уровня 3 (обязательно, D-041)** |
 | Docker | Engine ≥ 24, Compose v2 | актуальные стабильные, пиннинг |
-| Сеть | LAN-доступ | статический IP/домен для public-режима; VPN опционально |
+| Сеть | LAN-доступ | статический IP/домен для public-режима; VPN; интернет |
 
-Проверки готовности хоста (этап 1): `stat -fc %T /sys/fs/cgroup` = cgroup2fs; `docker info` (cgroup v2, driver); `nproc`; `free -h`; `df -h /srv`.
+Проверки готовности хоста (этап 1): `stat -fc %T /sys/fs/cgroup` = cgroup2fs; `docker info` (cgroup v2, driver); `nproc`; `free -h`; `df -h /srv`. Фактические CPU/RAM фиксируются при развёртывании и используются для подбора лимитов (Q-007/D-040).
 
 ## 2. Подготовка хоста
 
 1. Сервисный пользователь/группа `document-platform` (uid/gid 10001).
 2. Каталоги: `/srv/document-platform/{staging/uploads,objects,quarantine,trash,metadata,work,backups,logs}`; владелец 10001:10001; права 0750 (backups 0700).
-3. Отдельный том для backups (рекомендация); LUKS-шифрование томов — опционально на уровне ОС.
+3. Отдельный том для backups (уровень 1); отдельный физический диск/NAS-монтирование для уровня 2 (BACKUP_RESTORE.md §1); LUKS-шифрование томов — опционально на уровне ОС. Удалённое хранилище уровня 3 настраивается при развёртывании.
 4. Firewall: публичны только 80/443. Внимание: Docker-публикация портов обходит ufw — ограничивать через цепочку DOCKER-USER или не публиковать лишнее (в compose публикуется только caddy).
 5. sysctl: `fs.inotify.max_user_watches` (для dev), `vm.swappiness=10`; swap 4–8 GB как буфер.
 6. Время: NTP синхронизация (JWT/WAL/аудит зависят от времени).
@@ -35,7 +35,7 @@
 
 Тома: bind `/srv/document-platform/*` по матрице доступа STORAGE.md §1; `postgres_data` — named volume; `redis_data` — named volume (AOF); `plugin_store` — не нужен (пакеты-объекты в objects).
 
-Профили compose: `default` (ядро), `optional` (clamav, onlyoffice, otel-collector).
+Профили compose: `default` (ядро **+ clamav** — целевой обязательный компонент), `optional` (onlyoffice, otel-collector). veraPDF — CLI/JRE в worker-образе (не отдельный контейнер); restic — в maintenance-образе (offsite-задача, не контейнер).
 
 Иллюстративный фрагмент (полный файл — этап 1/22):
 
@@ -86,22 +86,23 @@ services:
     networks: [edge, internal]
 
   worker-office:
-    image: document-platform/worker:${VERSION}@sha256:<digest>
+    image: document-platform/worker:${VERSION}@sha256:<digest>   # включает LibreOffice + veraPDF(JRE) + restic(maintenance)
     command: celery -A workers.celery_app worker -Q office -c 2 --prefetch-multiplier=1 -n office@%h
     env_file: [secrets/app.env]
     volumes:
       - /srv/document-platform/objects:/srv/document-platform/objects:ro
       - /srv/document-platform/work:/srv/document-platform/work
       - /srv/document-platform/metadata:/srv/document-platform/metadata
-    deploy: {resources: {limits: {memory: 9G, cpus: "4.0", pids: 512}}}
+    deploy: {resources: {limits: {memory: 9.5G, cpus: "4.0", pids: 512}}}   # 2×4G + overhead incl. veraPDF
     cgroup: private
     read_only: true
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     networks: [internal]
 
-  # worker-pdf (4.5G/4, -c 2), worker-ocr (7G/4, -c 1), worker-image (4.5G/4, -c 2),
-  # worker-text (2.5G/2, -c 2), worker-maintenance (1G/1, -c 2) — аналогично
+  # worker-pdf (5G/4, -c 2), worker-ocr (7.5G/4, -c 1), worker-image (4.5G/4, -c 2),
+  # worker-text (2.5G/2, -c 2), worker-maintenance (1.5G/1, -c 2, включает restic) — аналогично.
+  # Лимиты контейнеров и учёт veraPDF/restic — RESOURCE_MANAGEMENT.md §3/§3.1.
 
   scheduler:
     image: document-platform/worker:${VERSION}@sha256:<digest>
@@ -131,15 +132,17 @@ services:
     deploy: {resources: {limits: {memory: 1G}}}
     networks: [internal]   # порт НЕ публикуется
 
-  clamav:      # profiles: [optional]
+  clamav:      # ЦЕЛЕВОЙ компонент (required fail-closed, D-017), включён по умолчанию
     image: clamav/clamav:1.3@sha256:<digest>
     deploy: {resources: {limits: {memory: 2G}}}
     networks: [internal]
 
-  onlyoffice:  # profiles: [optional]
+  onlyoffice:  # profiles: [optional] — выключен до подтверждения лицензии (Q-003)
     image: onlyoffice/documentserver:8.1@sha256:<digest>
     deploy: {resources: {limits: {memory: 4G}}}
     networks: [internal]
+
+  # otel-collector: profiles: [optional], memory 512M
 
 networks:
   edge: {}
@@ -151,33 +154,33 @@ volumes:
   caddy_data: {}
 ```
 
-Примечания: `internal: true` у сети internal запрещает внешний доступ контейнерам (worker-конвертеры без интернета); ONLYOFFICE-адаптеру нужен внутренний доступ — он в internal. Образы пиннятся digest; секреты — файлами, не в compose-переменных окружения репозитория.
+Примечания: `internal: true` у сети internal запрещает внешний доступ контейнерам (worker-конвертеры без интернета); ONLYOFFICE-адаптеру нужен внутренний доступ — он в internal; offsite-restic ходит в удалённое хранилище через maintenance-задачу с явным сетевым исключением (только хост хранилища, D-041). Образы пиннятся digest; секреты — файлами, не в compose-переменных окружения репозитория.
 
 ## 4. Caddy: маршрутизация и TLS
 
 | Путь | Upstream | Примечание |
 |------|----------|------------|
 | `/api/*` | api:8000 | REST + WS upgrade + SSE; таймауты для стримов |
-| `/files/tus/*` | tusd:8080 | base-path совпадает; hooks внутренними адресами |
+| `/files/tus/*` | tusd:8080 | **`handle` (НЕ `handle_path`): префикс `/files/tus` сохраняется** и совпадает с tusd `-base-path /files/tus/`; hooks внутренними адресами |
 | `/internal/*`, `/metrics`, `/healthz`, `/readyz` | **не маршрутизируются** | 404 наружу |
 | всё остальное | static `/srv/www` | SPA fallback `try_files → index.html`; immutable-кэш для assets |
 
-Иллюстративный Caddyfile (этап 1/22):
+Иллюстративный Caddyfile (этап 1/22). HSTS — **только в public-сайте**; LAN/dev без домена запускаются без HSTS:
 
 ```
 {
-    email admin@example.org        # режим public
-    # auto_https disable_redirects # режим lan/internal — по настройке
+    email admin@example.org        # public-режим: ACME-провайдер
 }
 
-platform.example.org {           # или :443 с tls internal для LAN
+# Общие маршруты и базовые заголовки (БЕЗ HSTS)
+(platform) {
     encode zstd gzip
     header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Content-Type-Options "nosniff"
         Referrer-Policy "strict-origin-when-cross-origin"
         Permissions-Policy "camera=(), microphone=(), geolocation=()"
-        Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://platform.example.org; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://{host}; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        X-Frame-Options "DENY"
         -Server
     }
     @api path /api/*
@@ -187,7 +190,8 @@ platform.example.org {           # или :443 с tls internal для LAN
             transport http { read_timeout 0 }
         }
     }
-    handle_path /files/tus/* {
+    # handle, НЕ handle_path: префикс сохраняется = tusd -base-path /files/tus/
+    handle /files/tus/* {
         reverse_proxy tusd:8080
     }
     handle {
@@ -199,9 +203,22 @@ platform.example.org {           # или :443 с tls internal для LAN
     }
     log { output file /srv/document-platform/logs/caddy-access.log { roll_size 50mb roll_keep 5 } }
 }
+
+# ЦЕЛЕВОЙ public-режим: домен + ACME, HSTS включён (только здесь)
+platform.example.org {
+    import platform
+    header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+}
+
+# LAN/VPN/dev без домена: внутренний CA, БЕЗ HSTS; запуск не блокируется
+:443 {
+    tls internal
+    import platform
+    # HSTS намеренно отсутствует
+}
 ```
 
-TLS-режимы (SECURITY.md §3): public (ACME автоматически), lan (`tls internal` — CA Caddy, инструкция доверия для клиентов), self-signed (свой сертификат). Query-параметр `ticket` маскируется в access-логах.
+TLS-режимы (SECURITY.md §3, D-031): **public — целевой** (домен + ACME, HSTS); lan/vpn — доверенные сертификаты (internal CA Caddy или собственный), без HSTS; dev без домена — `tls internal`, без HSTS. Конкретный домен определяется при развёртывании. Query-параметр `ticket` маскируется в access-логах.
 
 ## 5. Секреты
 
@@ -212,21 +229,23 @@ TLS-режимы (SECURITY.md §3): public (ACME автоматически), la
 | JWT_SECRET | HS256 подпись (≥256 бит) | `openssl rand -base64 48` |
 | INTERNAL_HOOK_TOKEN | tusd hooks → API | `openssl rand -base64 32` |
 | BOOTSTRAP_ADMIN_PASSWORD | первый admin | интерактивно/менеджер паролей |
+| RESTIC_PASSWORD / RESTIC_REPOSITORY | offsite-репозиторий (D-041) | `openssl rand -base64 48`; адрес — при развёртывании |
+| OFFSITE_SSH_KEY | доступ к удалённому хосту (sftp) | ssh-keygen; вне бэкапов |
 | ONLYOFFICE_JWT_SECRET | optional адаптер | по документации ONLYOFFICE |
 
-Хранение: `deploy/secrets/*.env` и файлы секретов, chmod 600, владелец root/10001, **gitignore**; в репозитории только `.env.example` с placeholders. Ротация: JWT — kid grace 15 мин; PG/Redis — окно обслуживания с перезапуском; процедура фиксируется в аудит. Секреты в бэкапы не включаются (BACKUP_RESTORE.md §8).
+Хранение: `deploy/secrets/*.env` и файлы секретов, chmod 600, владелец root/10001, **gitignore**; в репозитории только `.env.example` с placeholders. Ротация: JWT — kid grace 15 мин; PG/Redis — окно обслуживания с перезапуском; restic key — по процедуре с перешифровкой; процедура фиксируется в аудит. Секреты в бэкапы не включаются; ключ restic — офлайн-копия в менеджере паролей (BACKUP_RESTORE.md §8).
 
 ## 6. Порядок запуска и healthchecks
 
 1. `postgres`, `redis` → healthy (pg_isready / redis-cli ping).
 2. Миграции: `alembic upgrade head` (CLI, до старта api; в production не auto-migrate на старте).
-3. `api` → readyz (PG+Redis+FS+каталоги).
-4. `tusd`, `scheduler`, `workers` → celery inspect ping / process check.
+3. `api` → readyz (PG+Redis+FS+каталоги+clamd).
+4. `tusd`, `scheduler`, `workers`, `clamav` → celery inspect ping / process check / clamd ping.
 5. `caddy` → TLS + маршруты.
-6. Bootstrap-admin (первый запуск), регистрация встроенных плагинов, дефолтные settings.
+6. Bootstrap-admin (первый запуск), регистрация встроенных плагинов, дефолтные settings (clamav.mode=required).
 7. Smoke-чеклист (§9).
 
-Restart policy: `unless-stopped`; healthcheck-зависимости через `depends_on.condition`. Порядок остановки обратный (caddy → workers drain → api → scheduler → tusd → redis → postgres).
+Restart policy: `unless-stopped`; healthcheck-зависимости через `depends_on.condition`. Порядок остановки обратный (caddy → workers drain → api → scheduler → tusd → clamav → redis → postgres).
 
 ## 7. Логирование
 
@@ -240,30 +259,35 @@ Restart policy: `unless-stopped`; healthcheck-зависимости через 
 
 - **Перезапуск сервиса**: `docker compose restart <svc>`; worker — drain (перестать принимать, дождаться текущих) через maintenance-режим при обновлении.
 - **Ротация JWT**: добавить новый kid в secrets → rolling restart api → старый kid удалить через 15 мин.
-- **Обновление сертификатов**: Caddy ACME автоматически; internal CA — перевыпуск по инструкции.
-- **Бэкап/восстановление**: BACKUP_RESTORE.md; перед обновлением — pre_update набор.
+- **Обновление сертификатов**: Caddy ACME автоматически (public); internal CA — перевыпуск по инструкции.
+- **Бэкап/восстановление**: BACKUP_RESTORE.md (локальный + обязательный offsite); перед обновлением — pre_update набор.
 - **Обновление версии**: UPDATE_MANAGEMENT.md §3.
 - **Диагностика**: System Overview/Resources; `docker compose logs`; поиск по request_id/job_id в логах; OTel traces.
 
 ## 9. Smoke-чеклист после развёртывания
 
-- [ ] `GET /api/v1/system/health` → ok; `/readyz` внутри → ok.
+- [ ] `GET /api/v1/system/health` → ok; `/readyz` внутри → ok (включая clamd).
 - [ ] Снаружи доступны только 80/443 (сканирование портов хоста).
 - [ ] PG/Redis/tusd порты недоступны извне и из edge-сети без авторизации.
+- [ ] TLS public+ACME работает; **HSTS присутствует только в public**; LAN/dev без HSTS запускается.
 - [ ] Login admin → access/refresh; logout; reuse detection (негативный тест).
-- [ ] tus-загрузка тестового файла → scan → ready; скачивание с Range.
+- [ ] tus-загрузка тестового файла (путь `/files/tus/` совпадает с base-path) → scan → ready; скачивание с Range.
+- [ ] **ClamAV fail-closed**: при остановленном clamd файл остаётся quarantined, конвертация запрещена; после старта — rescan → ready.
 - [ ] Конвертация docx→pdf (canary) → succeeded + Quality Report.
 - [ ] WS подключается по ticket; событие приходит; SSE fallback работает.
-- [ ] Manual backup → verified; restore drill (scratch).
+- [ ] Manual backup → verified; local restore drill (scratch); **offsite-набор создан, `restic check` ok**.
 - [ ] Логи пишутся, ротируются, без секретов.
-- [ ] Resource limits видны в System Resources; isolation_mode зафиксирован.
+- [ ] Resource limits видны в System Resources; isolation_mode зафиксирован; бюджет двух режимов сходится.
 
 ## 10. Production hardening (этап 22)
 
 - Пиннинг digest всех образов; lock-файлы зависимостей; CI-аудит без критических CVE.
 - non-root контейнеры, read-only rootfs, cap_drop ALL, no-new-privileges (проверено).
 - Firewall/DOCKER-USER: только 80/443; SSH — по ключам, отдельный порт/VPN (вне платформы).
+- **HSTS только public**; домен/ACME настроены; LAN/VPN доверенные сертификаты выданы.
+- **ClamAV required fail-closed** подтверждён тестом; off запрещён в production-профиле.
 - Мониторинг алертов доставляется (notification + optional webhook/email вне v1-ядра).
-- Restore drill выполнен; RPO/RTO подтверждены на тестовых данных.
+- **Offsite-бэкап обязателен**: удалённое хранилище настроено, шифрование restic активно, ключ в офлайн-копии; local + offsite restore drill выполнены; RPO/RTO подтверждены.
+- Фактические CPU/RAM хоста зафиксированы; лимиты подобраны и подтверждены нагрузкой (этап 21).
 - Документация оператора: runbook RECOVERY.md §10, BACKUP_RESTORE.md §6, UPDATE_MANAGEMENT.md.
 - Секреты ротированы после первого развёртывания; bootstrap-пароль сменён.

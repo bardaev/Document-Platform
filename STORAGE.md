@@ -56,7 +56,7 @@ tusd 2 (протокол tus 1.0.0) — sidecar за Caddy (`/files/tus/`). Exte
    - перемещение staging → `quarantine/<sha256>` (rename в пределах одной ФС — атомарно);
    - транзакция: `files(status=quarantined, scan_status=pending)` + outbox `file.scan`;
    - relay диспетчеризует scan-задачу (worker-maintenance).
-4. **Сканирование** (FILE_SECURITY.md): clean → promote quarantine → objects (`ref_count++`, seal 0444), `files.status=ready`, outbox `file.ready`; infected/suspicious → остаётся в quarantine, `scan_status`, уведомление, политика block/warn.
+4. **Сканирование** (FILE_SECURITY.md): clean → promote quarantine → objects (`ref_count++`, seal 0444), `files.status=ready`, outbox `file.ready`; infected/suspicious → остаётся в quarantine, `scan_status`, уведомление, событие, политика block/warn; ошибка/недоступность ClamAV (required) → fail-closed: файл quarantined, конвертация запрещена, retry после восстановления.
 5. **expiration**: сессии старше 24 ч — tusd expiration + Recovery orphan_cleanup удаляет staging-файлы.
 
 Гарантии: байты сначала на диск (fsync по политике tusd), метаданные — после; сироты staging не считаются файлами и чистятся sweep-ом. Повторный post-finish идемпотентен (по upload_id).
@@ -109,7 +109,7 @@ GC (maintenance-задача, ежедневно + по запросу):
 
 - Потеря `metadata/` — регенерация (превью/OCR) фоновыми задачами.
 - Потеря `work/`, `staging/` — безопасно: задачи перезапускаются (leases), загрузки докачиваются/истекают.
-- Повреждение объекта (SHA256 mismatch) — alert, файл помечается `scan_status=error`, восстановление из бэкапа (BACKUP_RESTORE.md §7 file-level restore).
+- Повреждение объекта (SHA256 mismatch) — alert, файл помечается `scan_status=error`, восстановление из бэкапа (BACKUP_RESTORE.md §6.2 file-level restore, включая offsite).
 - Потеря `objects/` — полное восстановление из бэкапа + WAL для БД; порядок и проверка — RECOVERY.md §8.
 - Бэкап objects: rsync/hardlink snapshot (объекты неизменяемы ⇒ инкрементальный бэкап безопасен без блокировок).
 

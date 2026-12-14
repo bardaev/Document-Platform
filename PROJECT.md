@@ -109,6 +109,7 @@ Document Platform — расширяемая серверная платформ
 | tusd 2 | Resumable uploads (tus 1.0), sidecar с hooks в API |
 | Linux cgroups v2 | Лимиты ресурсов контейнеров и (при делегировании) задач |
 | OpenTelemetry | Трассировка, метрики, логи; OTLP-экспорт и Prometheus-эндпоинт |
+| restic | Обязательный шифрованный offsite-бэкап (уровень 3 стратегии, D-041/Q-005) |
 
 ### Конвертеры
 
@@ -124,14 +125,14 @@ Document Platform — расширяемая серверная платформ
 | Tesseract | OCR | обязательный |
 | libvips | Image | обязательный |
 | ImageMagick | Image | обязательный |
-| ClamAV (clamd) | File Security | необязательный (D-017) |
-| veraPDF | QA (PDF/A валидация) | необязательный, предложен (D-014, требует подтверждения Q-004) |
+| ClamAV (clamd) | File Security | целевой, включён (required fail-closed, D-017/Q-006); off — только dev |
+| veraPDF | QA (PDF/A валидация) | включён в целевую конфигурацию optional (D-014/Q-004); при недоступности — честный warn «не подтверждено» |
 
 ### Тестирование
 
 pytest (unit/integration), Vitest + Testing Library (frontend unit), Playwright (E2E), locust (нагрузочное, dev-зависимость, обоснование D-025).
 
-Все дополнения к стеку перечислены и обоснованы в DECISIONS.md (D-003, D-007, D-009, D-014, D-025). Новых обязательных технологий без обоснования не вводится.
+Все дополнения к стеку перечислены и обоснованы в DECISIONS.md (D-003, D-007, D-009, D-014, D-025, D-041 — restic для обязательного шифрованного offsite-бэкапа). Новых обязательных технологий без обоснования не вводится.
 
 ## 6. Ключевые архитектурные инварианты
 
@@ -172,9 +173,12 @@ pytest (unit/integration), Vitest + Testing Library (frontend unit), Playwright 
 | Таймауты задач (soft/hard), с | office 300/600, pdf 120/300, ocr 1800/3600, image 60/120, text 120/240 |
 | Макс. размер загрузки | 5 GiB (глобально); office 512 MiB, pdf 2 GiB, ocr 1 GiB, image 256 MiB, text 64 MiB |
 | Корзина | retention 30 дней; GC объектов с ref_count=0 — grace 7 дней |
-| Бэкапы | ежедневно 02:30; retention 7 daily / 4 weekly / 6 monthly; WAL archive_timeout=300 с |
+| Бэкапы | ежедневно 02:30; retention 7 daily / 4 weekly / 6 monthly; WAL archive_timeout=300 с; уровни: локальный + отдельный диск/NAS + обязательный шифрованный offsite (restic, D-041) |
 | Disk admission | свободно ≥ max(20 GiB, 10% тома) |
-| Ресурсный профиль 64 GB | office 2×4 GB, pdf 2×2 GB, ocr 1×6 GB, image 2×2 GB, text 2×1 GB (предложено, D-011) |
+| TLS (целевой) | public + ACME Caddy; HSTS только public; LAN/VPN — доверенные сертификаты без HSTS; dev без домена не блокируется (D-031) |
+| ClamAV | целевой required fail-closed; off только dev (D-017) |
+| veraPDF | включён в целевой optional-набор; при недоступности — warn pdfa_unverified (D-014) |
+| Ресурсный профиль 64 GB / 8 ядер | office 2×4 GB, pdf 2×2 GB, ocr 1×6 GB, image 2×2 GB, text 2×1 GB — предварительный расчётный (D-011/D-040); фактический хост — при развёртывании, подтверждение — этап 21 |
 
 ## 8. Роли и доступ
 
@@ -205,7 +209,7 @@ pytest (unit/integration), Vitest + Testing Library (frontend unit), Playwright 
 | DEPLOYMENT.md | Хост, compose-топология, Caddy, TLS, запуск |
 | TESTING.md | Стратегия тестирования, golden corpus, нагрузка, CI |
 | IMPLEMENTATION_PLAN.md | 23 этапа: цели, задачи, тесты, приёмка, блокировки |
-| DECISIONS.md | ADR-решения, противоречия, открытые вопросы |
+| DECISIONS.md | ADR-решения, противоречия, решённые вопросы Q-001…Q-007, риски |
 | CHANGELOG.md | История изменений |
 | AGENTS.md | Правила работы для людей и AI-агентов |
 
@@ -214,9 +218,9 @@ pytest (unit/integration), Vitest + Testing Library (frontend unit), Playwright 
 1. Все 23 этапа IMPLEMENTATION_PLAN.md приняты по критериям.
 2. Golden-тесты подтверждают заявленную матрицу форматов; непроверенные пары не заявлены.
 3. Нагрузочный тест на целевом сервере подтвердил или скорректировал ресурсный профиль.
-4. Тест восстановления из бэкапа выполнен успешно (restore drill).
-5. Тесты восстановления после сбоя Worker/процессов пройдены (chaos-сценарии).
-6. Security-чеклист SECURITY.md закрыт; публичный доступ только через Caddy.
+4. Тесты восстановления из бэкапа выполнены успешно: local restore drill + обязательный offsite (restic) backup/check/restore drill.
+5. Тесты восстановления после сбоя Worker/процессов пройдены (chaos-сценарии), включая ClamAV fail-closed.
+6. Security-чеклист SECURITY.md закрыт; публичный доступ только через Caddy; целевой TLS public+ACME, HSTS только public; ClamAV required fail-closed подтверждён.
 7. Документация актуальна; CHANGELOG.md ведётся; AGENTS.md соблюдается.
 
 ## 11. Правила изменения требований

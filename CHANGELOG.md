@@ -13,6 +13,27 @@
 - Этап 1: репозиторий и инфраструктура (каркас monorepo, образы, compose, CI) — после подтверждения этапа 0.
 - Этапы 2–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.0.1] - 2026-12-14
+
+### Changed — ЭТАП 0: уточнения по результатам проверки пользователя
+- Зафиксированы ответы Q-001…Q-007 (DECISIONS.md §4 переведён в «решённые вопросы»; оставшиеся конкретные значения — параметры развёртывания этапа 22).
+- **Q-001 / TLS:** целевой режим public + ACME Caddy; доступ LAN/VPN/интернет обязателен; LAN/VPN — доверенные сертификаты; dev без домена не блокируется. **HSTS включается только в public-режиме** (условные примеры исправлены в DEPLOYMENT.md §4 и SECURITY.md §3/§13; PROJECT.md §7, D-031).
+- **tusd routing:** исправлено `handle_path /files/tus/*` → `handle /files/tus/*` (префикс сохраняется и совпадает с tusd `-base-path /files/tus/`); DEPLOYMENT.md §4, D-004.
+- **Q-006 / ClamAV:** включён в целевую конфигурацию, режим `required` **fail-closed**; ошибка/недоступность/недостоверный результат не разрешают конвертацию; файл в quarantine до завершения проверок; повтор после восстановления; `off` только dev (запрещён в production); настройка `on_error=allow_with_warning` удалена. Согласованы D-017, FILE_SECURITY.md §1/§6/§7/§10/§11, SECURITY.md §1/§19, RESOURCE_MANAGEMENT.md §7/§9, ARCHITECTURE.md, STORAGE.md, API_SPECIFICATION.md, RECOVERY.md, TESTING.md, FRONTEND.md, IMPLEMENTATION_PLAN.md 20f/21/22.
+- **Q-005 / Backup:** offsite — обязательная часть целевой стратегии (три уровня: локальный / отдельный диск-NAS / удалённый). Шифрование перед передачей и при хранении, проверка целостности, регулярные restore-тесты (monthly local + quarterly offsite). BACKUP_RESTORE.md §1/§2/§4/§5/§6/§8/§9/§10, D-023 уточнён.
+- **Q-004 / veraPDF:** включён в целевую конфигурацию optional-компонентов; при недоступности — честный warn `pdfa_unverified` (D-014, QUALITY_ASSURANCE.md §2/§4.2/§7, CONVERSION_ENGINE.md §5.7/§6, ARCHITECTURE.md, IMPLEMENTATION_PLAN.md 13/16/20f).
+- **Ресурсный бюджет:** показаны базовый (целевой) и полный режимы без двойного учёта: worker-контейнеры 30.5 GB (veraPDF/restic учтены в overhead), инфраструктура 8 GB, ClamAV 2 GB (базовый), резерв ОС ≥8 GB ⇒ базовый 48.5 GB / полный 53 GB при 64 GB. Лимиты контейнеров обновлены (office 9.5G, pdf 5G, ocr 7.5G, image 4.5G, text 2.5G, maintenance 1.5G). RESOURCE_MANAGEMENT.md §3/§3.1/§6/§13, DEPLOYMENT.md §3, PROJECT.md §7. `optional_pressure` применяется только к ONLYOFFICE/otel.
+- **D-011 / Q-007:** исправлена ошибочная привязка text-пула к Q-007; text-пул остаётся в предварительном профиле, параметры подтверждаются нагрузкой этапа 21 (D-040). Профиль 64 GB / 8 ядер — предварительный расчётный, не окончательный; фактический хост — при развёртывании.
+- **Q-002 / Q-003:** подтверждены defaults (один admin, multi-user расширяемость, регистрация закрыта; ONLYOFFICE адаптер реализуется на этапе 17, выключен до отдельного подтверждения лицензии).
+
+### Added
+- **D-041** — новый ADR: обязательный шифрованный offsite-бэкап через **restic** (новая зависимость обоснована: клиентское шифрование AES-256-CTR+Poly1305, целостность `restic check`, дедупликация, prune, бэкенды sftp/s3/b2/rest). Все 40 исходных ADR сохранены; итого 41 ADR.
+- Риски **R-19** (потеря ключей offsite) и **R-20** (недоступность удалённого хранилища); итого 20 рисков.
+- CHANGELOG: запись 0.0.1; секреты restic/offsite добавлены в SECURITY.md §14 и DEPLOYMENT.md §5.
+
+### Notes
+- Программная реализация не создавалась; изменена только документация этапа 0. 12 принципов, 23 этапа сохранены. Этап 1 не начат.
+
 ## [0.0.0] - 2026-12-14
 
 ### Added — ЭТАП 0: Архитектура и документация
@@ -26,7 +47,7 @@
 - TASK_QUEUE.md: Celery-топология, dispatch через Outbox, state machine (8 статусов), leases/heartbeat, повторы/классы ошибок, отмена, batch parent/child, Event System.
 - RESOURCE_MANAGEMENT.md: трёхуровневые лимиты, cgroups v2 + Docker limits + rlimits, Admission Control, Resource Scheduler (PSI, динамическая параллельность), стартовый профиль 64 GB (office 2×4, pdf 2×2, ocr 1×6, image 2×2 + text 2×1), резервы ОС/инфраструктуры, обнаружение перегрузок, план нагрузочной проверки.
 - SECURITY.md: модель угроз, периметр (Caddy-only), TLS-режимы, Argon2id, JWT/refresh rotation/reuse detection, API keys, WS tickets, rate limiting, lockout, CORS/CSRF/headers, секреты, аудит, чеклист приёмки.
-- FILE_SECURITY.md: сигнатурная валидация, zip/pixel-bombs, активный контент (PDF/Office/SVG/XML), ClamAV optional, карантин/политики/sanitization, тестовые фикстуры.
+- FILE_SECURITY.md: сигнатурная валидация, zip/pixel-bombs, активный контент (PDF/Office/SVG/XML), ClamAV (в 0.0.0 — optional; изменено на required fail-closed в 0.0.1), карантин/политики/sanitization, тестовые фикстуры.
 - QUALITY_ASSURANCE.md: 4 профиля с параметрами по семействам, конвейер проверок, visual regression (MuPDF+SSIM), шрифты/PDF/A/OCR-confidence, Quality Report schema, verdict→статус, golden-политика.
 - RECOVERY.md: таксономия сбоев, lease/dispatch/retry sweeps, startup reconciliation, потеря Redis/PG/disk-full, integrity audit, chaos-сценарии, runbook; RPO ≤5 мин / RTO ≤15 мин (цели).
 - BACKUP_RESTORE.md: PITR (WAL + weekly basebackup) + nightly dump + objects rsync/hardlink snapshots, manifest/checksums/верификация, retention 7/4/6, monthly drill, restore runbooks (full/file-level/logical).

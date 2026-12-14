@@ -70,7 +70,7 @@ graph LR
 - **Цель:** resumable-загрузка больших файлов end-to-end.
 - **Задачи:** tusd-контейнер за Caddy; hooks (pre-create/post-receive/post-finish/post-terminate) → внутренние эндпоинты API с X-Internal-Token; upload_sessions; потоковый SHA256 post-finish; quarantine + scan job + file.ready событие (минимальный outbox — полная система этап 7); expiration 24 ч + cleanup; статус сессии GET /uploads/{id}; базовый admission загрузки (quota, size cap, disk).
 - **Зависимости:** этап 3.
-- **Ожидаемые результаты:** загрузка с паузой/докачкой; файл ready после проверки; сироты чистятся.
+- **Ожидаемые результаты:** загрузка с паузой/докачкой; файл ready после проверки; сироты чистятся. Примечание: на этапах 3–4 scan — структурный (сигнатуры/бомбы/активный контент); полный ClamAV required fail-closed вводится на этапе 20f; production-приёмка (этап 22) требует включённого ClamAV.
 - **Изменяемые компоненты:** deploy (tusd, Caddy route), files/uploads, storage hooks, maintenance.
 - **Обязательные тесты:** integration tus (create/pause/resume/finish/terminate, отказ pre-create, повторный finish идемпотентен); загрузка 1–2 GiB с обрывом соединения; RAM-профиль tusd/API; expiration cleanup.
 - **Критерии приёмки:** докачка после обрыва без потери данных; declared/actual size сверяются; quarantine не отдаётся наружу.
@@ -167,7 +167,7 @@ graph LR
 ## Этап 13 — PDF
 
 - **Цель:** PDF-операции и конвертации.
-- **Задачи:** плагин pdf-core (qpdf linearize/compress/split/merge/rotate/encrypt/decrypt/check; Poppler pdfinfo/pdffonts/pdftotext; MuPDF draw/clean); pdf→png/jpeg/tiff/txt; pdf→pdfa-2b конвейер (Ghostscript через OCRmyPDF); veraPDF optional (решение Q-004: без него pdfa_unverified → максимум warn); golden-корпус; QA structural/pages/fonts.
+- **Задачи:** плагин pdf-core (qpdf linearize/compress/split/merge/rotate/encrypt/decrypt/check; Poppler pdfinfo/pdffonts/pdftotext; MuPDF draw/clean); pdf→png/jpeg/tiff/txt; pdf→pdfa-2b конвейер (Ghostscript через OCRmyPDF); veraPDF в целевом optional-наборе (Q-004 решён: при недоступности pdfa_unverified → максимум warn); golden-корпус; QA structural/pages/fonts.
 - **Зависимости:** этап 12 (общий QA-конвейер).
 - **Ожидаемые результаты:** pdf-пары verified; операции работают на больших файлах потоково.
 - **Изменяемые компоненты:** plugins/pdf-core, worker-pdf, quality, golden.
@@ -200,7 +200,7 @@ graph LR
 ## Этап 16 — OCR
 
 - **Цель:** распознавание и searchable PDF.
-- **Задачи:** плагин ocr-core (OCRmyPDF: deskew/rotate/skip-text/optimize/output-type pdfa-2b; Tesseract rus+eng, TSV confidence); image→pdf/txt; pdf→txt при отсутствии слоя; QA ocr_confidence пороги; archival pdfa + veraPDF optional; golden скан-корпус; таймауты 1800/3600, --jobs ≤2.
+- **Задачи:** плагин ocr-core (OCRmyPDF: deskew/rotate/skip-text/optimize/output-type pdfa-2b; Tesseract rus+eng, TSV confidence); image→pdf/txt; pdf→txt при отсутствии слоя; QA ocr_confidence пороги; archival pdfa + veraPDF (целевой валидатор; при недоступности — warn unverified); golden скан-корпус; таймауты 1800/3600, --jobs ≤2.
 - **Зависимости:** этап 15.
 - **Ожидаемые результаты:** ocr-пары verified; confidence в отчётах.
 - **Изменяемые компоненты:** plugins/ocr-core, worker-ocr, quality, golden.
@@ -211,7 +211,7 @@ graph LR
 ## Этап 17 — ONLYOFFICE Adapter (необязательный)
 
 - **Цель:** альтернативный office-движок как optional-адаптер.
-- **Задачи:** onlyoffice-контейнер (compose optional profile); плагин-адаптер conversion API (внутренняя сеть — единственное network-исключение sandbox, семафор 1); health-check + fallback на LibreOffice; options.engine выбор; лицензионная заметка AGPL/CE-лимиты (Q-003: активация только после подтверждения пользователя); golden-сравнение subset пар.
+- **Задачи:** onlyoffice-контейнер (compose optional profile); плагин-адаптер conversion API (внутренняя сеть — единственное network-исключение sandbox, семафор 1); health-check + fallback на LibreOffice; options.engine выбор; лицензионная заметка AGPL/CE-лимиты (Q-003 решён: адаптер выключен по умолчанию, активация только после отдельного подтверждения лицензии и условий использования); golden-сравнение subset пар.
 - **Зависимости:** этап 16.
 - **Ожидаемые результаты:** адаптер работает при включении; по умолчанию выключен.
 - **Изменяемые компоненты:** plugins/office-onlyoffice, deploy optional, router policy, golden.
@@ -248,37 +248,37 @@ graph LR
   - 20a Resources: PSI/cgroup sampling 5с, resource_samples/hourly, динамический Scheduler (effective concurrency, паузы, гистерезис), полный Admission, isolation_mode detection, settings-профили, alerts.
   - 20b Recovery: lease/dispatch/retry sweeps, startup reconciliation, Redis rebuild, orphan cleanup, integrity_audit полный, emergency disk-режим.
   - 20c Monitoring: OTel traces/metrics/logs, /metrics Prometheus, system overview/resources API + history, структурные логи request_id/job_id, alert-доставка.
-  - 20d Backup: daily dump + weekly basebackup + WAL archive + objects rsync/hardlink + manifest + verify + retention + monthly drill + manual/pre_update + file-level restore.
+  - 20d Backup: daily dump + weekly basebackup + WAL archive + objects rsync/hardlink + manifest + verify + retention + monthly local drill + manual/pre_update + file-level restore; уровень 2 (отдельный диск/NAS) + обязательный шифрованный offsite restic (backup+check+prune) + quarterly offsite drill (D-041).
   - 20e Updates: check/plan/apply flow, maintenance mode, health-gates, expand/contract discipline, rollback, plugin staged update интеграция.
-  - 20f File Security: полный конвейер (сигнатуры, zip/pixel-bombs, PDF/Office/SVG активный контент, defusedxml), ClamAV optional (off/on/required), quarantine-политики, sanitization, rescan/release admin.
+  - 20f File Security: полный конвейер (сигнатуры, zip/pixel-bombs, PDF/Office/SVG активный контент, defusedxml), ClamAV целевой required fail-closed (off только dev, запрещён в production; on_error=allow_with_warning удалён), quarantine-политики, sanitization, rescan/release admin, veraPDF в целевом optional-наборе.
 - **Зависимости:** этап 19.
 - **Ожидаемые результаты:** все эксплуатационные подсистемы работают; данные защищены и восстановимы.
 - **Изменяемые компоненты:** resources/, recovery/, monitoring/, backup/, updates/, file_security/, deploy.
 - **Обязательные тесты:** integration каждой подсистемы; backup→verify→scratch restore drill; chaos subset (worker crash, Redis outage, disk full); sandbox/security-бомбы; update/rollback flow; PSI-регулирование табличные сценарии; retention.
-- **Критерии приёмки:** restore drill успешен; emergency-режимы срабатывают; бэкап verified; обновление/откат по runbook; карантин-политики действуют.
-- **Условия блокировки:** провал drill; потеря данных в chaos; бэкап без верификации считается валидным; автообновление production.
+- **Критерии приёмки:** local restore drill успешен; offsite restic backup+check успешен; emergency-режимы срабатывают; бэкап verified; обновление/откат по runbook; карантин-политики действуют; ClamAV required fail-closed подтверждён (недоступность/ошибка → конвертация запрещена).
+- **Условия блокировки:** провал local/offsite drill; потеря данных в chaos; бэкап без верификации считается валидным; ClamAV fail-closed нарушен; автообновление production.
 
 ## Этап 21 — Тестирование и безопасность
 
 - **Цель:** консолидация качества, нагрузки и безопасности; подтверждение профиля.
-- **Задачи:** полный golden-регресс всех семейств; locust-сценарии (mixed/peaks/big files/batch/stability/upload storm) и подтверждение/корректировка ресурсного профиля (ADR); полный chaos-suite RECOVERY.md §9; security-чеклист SECURITY.md §19 + FILE_SECURITY §10; e2e full + axe + visual; pip-audit/npm audit (+trivy optional); повторный restore drill; тесты миграций на копии production-данных; документация/CHANGELOG актуализация.
+- **Задачи:** полный golden-регресс всех семейств; locust-сценарии (mixed/peaks/big files/batch/stability/upload storm, окно offsite под нагрузкой) и подтверждение/корректировка ресурсного профиля (ADR); полный chaos-suite RECOVERY.md §9 (включая clamd outage fail-closed и offsite outage); security-чеклист SECURITY.md §19 + FILE_SECURITY §10 (HSTS только public, ClamAV fail-closed, offsite-шифрование/ключи); e2e full + axe + visual; pip-audit/npm audit (+trivy optional); повторный local + quarterly offsite restore drill; тесты миграций на копии production-данных; документация/CHANGELOG актуализация.
 - **Зависимости:** этап 20.
-- **Ожидаемые результаты:** все gates зелёные; профиль подтверждён измерениями; уязвимости закрыты.
+- **Ожидаемые результаты:** все gates зелёные; профиль подтверждён измерениями; уязвимости закрыты; offsite-копия восстановима.
 - **Изменяемые компоненты:** tests/ (load, chaos, security), settings (уточнённый профиль), документация.
-- **Обязательные тесты:** весь перечень TESTING.md §5–11; критерии подтверждения профиля RESOURCE_MANAGEMENT.md §11.
-- **Критерии приёмки:** 0 OOM при базовой concurrency; p95 в timeout; PSI в порогах; 0 critical уязвимостей/a11y; chaos без потери данных; drill успешен.
-- **Условия блокировки:** критическая уязвимость; потеря данных в любом сценарии; профиль не подтверждён и не скорректирован ADR; flaky-тесты скрыты.
+- **Обязательные тесты:** весь перечень TESTING.md §5–11; критерии подтверждения профиля RESOURCE_MANAGEMENT.md §11; ClamAV fail-closed сценарии; offsite backup/check/restore.
+- **Критерии приёмки:** 0 OOM при базовой concurrency; p95 в timeout; PSI в порогах; бюджет базового/полного режимов сходится; 0 critical уязвимостей/a11y; HSTS только public; ClamAV fail-closed работает; chaos без потери данных; local + offsite drill успешны.
+- **Условия блокировки:** критическая уязвимость; потеря данных в любом сценарии; профиль не подтверждён и не скорректирован ADR; offsite не восстановим; ClamAV fail-closed нарушен; flaky-тесты скрыты.
 
 ## Этап 22 — Production Deployment
 
 - **Цель:** production-развёртывание на Personal Server.
-- **Задачи:** production compose с digest-пиннингом; hardening (non-root, read-only, cap_drop, no-new-privileges, firewall/DOCKER-USER); TLS-режим (public/lan/vpn) + доверие CA; секреты сгенерированы/ротированы; миграции на production-БД; bootstrap-admin + смена пароля; первый production backup + verify + drill; smoke-чеклист DEPLOYMENT.md §9; alert-доставка проверена; операторские runbook переданы; релизный тег + CHANGELOG; план отката готов.
+- **Задачи:** production compose с digest-пиннингом; hardening (non-root, read-only, cap_drop, no-new-privileges, firewall/DOCKER-USER); **целевой TLS public + ACME** (домен определяется здесь), HSTS только public, LAN/VPN доверенные сертификаты + доверие CA; секреты сгенерированы/ротированы (включая restic/offsite); миграции на production-БД; bootstrap-admin + смена пароля; **фактические CPU/RAM хоста зафиксированы, лимиты подобраны** (Q-007); первый production backup + verify + local drill; **настройка обязательного offsite-хранилища + restic backup/check + offsite restore drill**; ClamAV required fail-closed подтверждён; smoke-чеклист DEPLOYMENT.md §9; alert-доставка проверена; операторские runbook переданы; релизный тег + CHANGELOG; план отката готов.
 - **Зависимости:** этап 21 принят.
-- **Ожидаемые результаты:** платформа работает в production; доступ LAN/VPN/интернет через Caddy; восстановление отрепетировано.
+- **Ожидаемые результаты:** платформа работает в production; доступ LAN/VPN/интернет через Caddy (public+ACME); восстановление отрепетировано (local + offsite).
 - **Изменяемые компоненты:** deploy/ production-конфигурация, операционная документация (runbook), CHANGELOG.
-- **Обязательные тесты:** production smoke-чеклист; внешний порт-скан; TLS-проверка всех режимов; canary-конвертация; backup+drill на production-данных (scratch); rollback-репетиция.
-- **Критерии приёмки:** hardening-чеклист DEPLOYMENT.md §10 закрыт; smoke зелёный; RPO/RTO подтверждены; секреты ротированы; документация актуальна.
-- **Условия блокировки:** открытый порт внутреннего сервиса; hardening-пункт не закрыт; drill не выполнен; latest-образы.
+- **Обязательные тесты:** production smoke-чеклист; внешний порт-скан; TLS-проверка всех режимов + **HSTS только public** (негативный тест); canary-конвертация; **ClamAV fail-closed тест**; backup+local drill и offsite backup/check/restore drill на production-данных (scratch); rollback-репетиция.
+- **Критерии приёмки:** hardening-чеклист DEPLOYMENT.md §10 закрыт; smoke зелёный; RPO/RTO подтверждены; offsite-копия создана и восстановима; ClamAV required fail-closed; HSTS только public; фактический хост/лимиты зафиксированы; секреты ротированы; документация актуальна.
+- **Условия блокировки:** открытый порт внутреннего сервиса; hardening-пункт не закрыт; local/offsite drill не выполнен; offsite не настроен; ClamAV fail-closed нарушен; HSTS вне public; latest-образы.
 
 ---
 

@@ -29,7 +29,7 @@ graph TD
         PG[("PostgreSQL 17 — источник истины")]
         REDIS[("Redis 7 — broker, pub/sub, кэш")]
         FS["/srv/document-platform/ — объекты, staging, work, backups"]
-        OPT["Опционально: ClamAV, ONLYOFFICE, OTel Collector"]
+        OPT["ClamAV (целевой, required); опционально: ONLYOFFICE, OTel Collector"]
     end
     WEB -->|HTTPS| CADDY
     CLI -->|HTTPS| CADDY
@@ -64,7 +64,7 @@ graph TD
 | `scheduler` | celery beat | периодические задачи (sweep 30с, samples 5с через maintenance, backup 02:30, retention) | нет |
 | `postgres` | postgres:17 | БД + WAL-архив в `backups/wal` | нет |
 | `redis` | redis:7 | broker/pubsub/cache, AOF everysec, maxmemory-policy noeviction для broker-БД | нет |
-| `clamav` (optional) | clamav/clamav | антивирусное сканирование quarantine | нет |
+| `clamav` (целевой, required) | clamav/clamav | антивирусное сканирование quarantine (fail-closed, D-017) | нет |
 | `onlyoffice` (optional) | onlyoffice/documentserver | conversion API адаптера | нет |
 | `otel-collector` (optional) | otel/opentelemetry-collector | приём OTLP, экспорт во внешние системы | нет |
 
@@ -176,15 +176,15 @@ graph TD
 
 ### 4.15 File Security
 
-- **Ответственность:** валидация загруженных файлов (размер, расширение/MIME/сигнатура), детекция zip-bomb и активных конструкций PDF/Office/SVG, антивирус (ClamAV optional), карантин, политика block/warn/allow, sanitization-опции.
+- **Ответственность:** валидация загруженных файлов (размер, расширение/MIME/сигнатура), детекция zip-bomb и активных конструкций PDF/Office/SVG, антивирус (ClamAV required fail-closed, D-017), карантин, политика block/warn/allow, sanitization-опции.
 - **Интерфейсы:** `scan(file) -> ScanReport`, `quarantine`, `release`, `policy_for(mime)`.
-- **Зависимости:** Storage Manager, File Manager, Job Manager (задачи сканирования), ClamAV (optional), Event Manager, Audit Manager.
+- **Зависимости:** Storage Manager, File Manager, Job Manager (задачи сканирования), ClamAV (required fail-closed), Event Manager, Audit Manager.
 
 ### 4.16 Quality Assurance
 
 - **Ответственность:** профили (fidelity_first/editable/archival/compact), конвейер проверок результата (структура, MIME, страницы, шрифты, PDF/A, visual regression SSIM, OCR-confidence), Quality Report и verdict, пороги.
 - **Интерфейсы:** `profile_params(family, profile)`, `verify(plan, input, output) -> QualityReport`, `verdict(report)`.
-- **Зависимости:** Poppler/MuPDF/ImageMagick/qpdf/veraPDF(optional), Storage Manager, Job Manager (запись отчёта), Conversion Router (параметры профиля).
+- **Зависимости:** Poppler/MuPDF/ImageMagick/qpdf/veraPDF (целевой валидатор PDF/A), Storage Manager, Job Manager (запись отчёта), Conversion Router (параметры профиля).
 
 ### 4.17 Backup Manager
 
@@ -252,7 +252,7 @@ sequenceDiagram
     A->>S: streaming SHA256 + promote staging→quarantine
     A->>A: file(status=quarantined) + outbox file.scan в одной транзакции
     A->>W: dispatch scan job (через relay)
-    W->>W: File Security scan (+ClamAV optional)
+    W->>W: File Security scan (+ClamAV required fail-closed)
     W->>S: promote quarantine→objects (ref_count++)
     W->>A: file(status=ready) + outbox file.ready
     A-->>C: WS file.ready → UI обновляет список

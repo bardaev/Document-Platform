@@ -100,14 +100,15 @@
 
 ## 10. Security-тесты
 
-- Чеклист SECURITY.md §19 (порты, TLS, Argon2id, rotation/reuse, scopes/IDOR, tickets, rate/lockout, CORS/CSRF/headers, sandbox, аудит, аудит зависимостей).
-- FILE_SECURITY.md §10: EICAR, zip-bomb, JS-PDF, macro-docm, SVG-script/XXE, pixel-bomb, zip-slip, расширение/сигнатура mismatch.
+- Чеклист SECURITY.md §19 (порты, TLS public+ACME и LAN/dev, **HSTS только public** (негативный тест), Argon2id, rotation/reuse, scopes/IDOR, tickets, rate/lockout, CORS/CSRF/headers, sandbox, аудит, аудит зависимостей).
+- FILE_SECURITY.md §10: EICAR, zip-bomb, JS-PDF, macro-docm, SVG-script/XXE, pixel-bomb, zip-slip, расширение/сигнатура mismatch; **ClamAV fail-closed** (недоступность/ошибка/недостоверный результат → карантин, конвертация запрещена; clean → обработка; угроза → quarantine+событие; повтор после восстановления; off запрещён в production).
+- **Offsite-бэкап (D-041)**: restic backup+check, шифрование до передачи, восстановление из удалённого репозитория, недоступность хранилища → alert + локальные наборы целы, потеря ключа → drill детектирует.
 - Негативы: path traversal в именах/путях, JWT alg-confusion/expired/подпись, refresh reuse параллельный, ticket reuse, SQL-инъекции (ORM-параметризация), XSS в preview (CSP/sandbox).
 - pip-audit / npm audit: критические уязвимости блокируют CI; trivy образов — optional gate этапа 22.
 
 ## 11. Chaos/Recovery-тесты
 
-Сценарии RECOVERY.md §9 автоматизируются (compose kill/pause/fill): worker crash, api crash, Redis outage, disk full, object corruption, tool hang, duplicate delivery, WS→SSE→polling. Критерий: нет потери данных/невосстановимого состояния; алерты срабатывают; восстановление в RTO.
+Сценарии RECOVERY.md §9 автоматизируются (compose kill/pause/fill): worker crash, api crash, Redis outage, disk full, object corruption, tool hang, duplicate delivery, WS→SSE→polling, **clamd outage (fail-closed: конвертация запрещена, rescan после восстановления)**, **offsite repository outage (alert, локальные наборы целы)**. Критерий: нет потери данных/невосстановимого состояния; алерты срабатывают; восстановление в RTO.
 
 ## 12. CI-пайплайн (план этапа 1)
 
@@ -120,7 +121,7 @@ PR:
 nightly:
   golden full corpus → e2e full + axe + visual snapshots → chaos suite → load smoke
 release gate (этап 22):
-  все PR-gates + load profile confirmation + restore drill + security checklist + digest pinning
+  все PR-gates + load profile confirmation + local & offsite restore drill + security checklist (HSTS-only-public, ClamAV fail-closed) + digest pinning
 ```
 
 Flaky-политика: тест помечается flaky → карантин с issue → починка ≤ 1 этап; молчаливое отключение/скип тестов запрещён (AGENTS.md).
@@ -133,4 +134,4 @@ Flaky-политика: тест помечается flaky → карантин
 
 ## 14. Соответствие этапам
 
-Обязательные тесты каждого этапа перечислены в IMPLEMENTATION_PLAN.md (раздел «Обязательные тесты»); данный документ задаёт общие правила и инфраструктуру. Этап 21 консолидирует: полный golden, load-подтверждение профиля, security-чеклист, chaos, restore drill, e2e+a11y.
+Обязательные тесты каждого этапа перечислены в IMPLEMENTATION_PLAN.md (раздел «Обязательные тесты»); данный документ задаёт общие правила и инфраструктуру. Этап 21 консолидирует: полный golden, load-подтверждение профиля, security-чеклист (HSTS-only-public, ClamAV fail-closed), chaos (включая clamd/offsite outage), local + offsite restore drill, e2e+a11y.

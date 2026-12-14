@@ -25,6 +25,8 @@
 | Crash/побег плагина | exit codes, sandbox violations | задача failed; версия плагина quarantined | alert; rollback версии; ручной разбор | авто-изоляция |
 | Ошибка обновления | health-gates, canary | деградация сервиса | rollback образов/миграций/плагина (UPDATE_MANAGEMENT.md) | полуавто |
 | Потеря metadata/ (превью) | 404 превью, sweep | только UI-производные | регенерация фоновыми задачами | авто |
+| ClamAV недоступен/ошибка (required) | clamd health fail, scan error | новые загрузки 503; файлы quarantined; конвертация запрещена (fail-closed) | retry scan; rescan после восстановления clamd; alert critical | авто-детект + авто-retry |
+| Offsite-бэкап недоступен/ошибка | restic check/backup fail, lag > 36 ч | временное отсутствие удалённой копии; локальные наборы целы | alert critical; retry с backoff; quarterly offsite drill | авто-детект + retry |
 
 ## 2. Lease sweep и worker_lost
 
@@ -91,7 +93,7 @@ Redis не хранит истину. Последствия и действия
 
 ## 8. Полная потеря хранилища
 
-Порядок (runbook детально в BACKUP_RESTORE.md §6): секреты → каталоги → objects из snapshot → PG PITR → плагины (пакеты-объекты) → старт сервисов → reconciliation → integrity_audit → smoke. Регенерация metadata/ — фоном.
+Порядок (runbook детально в BACKUP_RESTORE.md §6): секреты (включая ключ restic из офлайн-копии) → каталоги → objects из snapshot уровня 1/2 (при их утрате — `restic restore` из offsite-репозитория уровня 3) → PG PITR (basebackup локальный или из offsite) → плагины (пакеты-объекты) → старт сервисов → reconciliation → integrity_audit → smoke. Регенерация metadata/ — фоном.
 
 ## 9. Chaos-тесты (этап 21)
 
@@ -104,6 +106,8 @@ Redis не хранит истину. Последствия и действия
 6. Зависание инструмента (sleep-заглушка в тестовом плагине) → timeout, kill, retry.
 7. Дубль Celery-сообщения → идемпотентный no-op.
 8. Обрыв WS → SSE fallback → polling; догон событий без потерь.
+9. Остановка clamd (required) → новые загрузки 503, файлы quarantined, конвертация запрещена (fail-closed); после старта clamd → авто-rescan → ready → конвертация разрешена.
+10. Недоступность offsite-репозитория → alert critical, локальные наборы продолжают создаваться; после восстановления — restic backup+check догоняет.
 
 Критерий: ни один сценарий не приводит к потере пользовательских данных или невосстановимому состоянию; все алерты срабатывают.
 
@@ -116,4 +120,6 @@ Redis не хранит истину. Последствия и действия
 | UI не обновляется | WS/SSE статус; `/events?after_seq=`; Redis health; relay unpublished |
 | Файл не скачивается | files.status/scan_status; quarantine-политика; integrity объекта |
 | Бэкап не выполнялся > 36 ч | backup job логи; место на томе backups; ручной `POST /backups` |
+| Файлы застряли в quarantined, конвертация запрещена | clamd health (required fail-closed); логи scan; restart clamav; авто-rescan/rescan после восстановления |
+| Offsite-бэкап не выполнялся > 36 ч | restic check/backup логи; доступность удалённого хранилища и ключа; retry; локальные наборы целы |
 | После обновления деградация | UPDATE_MANAGEMENT.md rollback; health-gates |

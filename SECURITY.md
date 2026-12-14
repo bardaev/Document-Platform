@@ -1,6 +1,6 @@
 # SECURITY.md — Безопасность платформы
 
-Версия: 1.0 (ЭТАП 0). Принцип Security-first. Изоляция конвертеров и проверка файлов — FILE_SECURITY.md; ресурсы — RESOURCE_MANAGEMENT.md.
+Версия: 1.1 (ЭТАП 0, уточнения 2026-12-14). Принцип Security-first. Изоляция конвертеров и проверка файлов — FILE_SECURITY.md; ресурсы — RESOURCE_MANAGEMENT.md. Целевой TLS-режим — public (Q-001), ClamAV — required fail-closed (Q-006).
 
 ---
 
@@ -10,13 +10,13 @@
 |--------|--------|------|
 | Компрометация учётной записи | перебор пароля, утечка токена | Argon2id, lockout, rotation, reuse detection, короткие access JWT |
 | Несанкционированный доступ к данным | IDOR, слабые scope | owner-проверки на каждом запросе, scope API-ключей, 404 вместо 403 для чужих сущностей |
-| Вредоносный документ | загрузка → конвертация | карантин, сигнатуры, ClamAV optional, sandbox без сети, rlimits (FILE_SECURITY.md) |
+| Вредоносный документ | загрузка → конвертация | карантин до завершения проверок, сигнатуры, **ClamAV required fail-closed**, sandbox без сети, rlimits (FILE_SECURITY.md) |
 | Побег из sandbox | exploit конвертера | отдельный процесс/uid, fs-jail, no-new-privileges, cap_drop ALL, cgroups, обновления инструментов |
 | DoS/перегрузка | большие файлы, очередь, fork-bomb | Admission, Scheduler, PSI, pids/FSIZE/AS лимиты, rate limiting |
-| Перехват трафика | интернет/VPN/LAN | TLS только через Caddy, HSTS, Secure cookies |
+| Перехват трафика | интернет/VPN/LAN | TLS через Caddy (целевой public+ACME), HSTS только public, Secure cookies |
 | CSRF/XSS | браузерный клиент | SameSite=Strict, Origin-проверки, CSP, токены не в localStorage |
 | Утечка секретов | репозиторий, логи | secrets вне git, маскирование в логах, ротация |
-| Потеря/порча данных | сбой, ошибка обновления | PG-истина, outbox, WAL, бэкапы, expand/contract (RECOVERY/BACKUP/UPDATE) |
+| Потеря/порча данных | сбой, ошибка обновления, потеря сервера | PG-истина, outbox, WAL, локальные + обязательный шифрованный offsite-бэкап, expand/contract (RECOVERY/BACKUP/UPDATE) |
 | Прямой доступ к БД/Redis | интернет | порты не публикуются, только внутренняя docker-сеть, пароли |
 
 ## 2. Сетевой периметр
@@ -29,13 +29,15 @@
 
 ## 3. TLS (Caddy)
 
-Режимы (settings deployment, D-031/Q-001):
+**Целевой режим — public** (Q-001 решён, D-031). Режимы (settings deployment):
 
-1. **public**: домен + ACME (Let's Encrypt/ZeroSSL) автоматически; HSTS включён.
-2. **lan**: внутренний CA Caddy (`tls internal`) или собственный сертификат; клиенты LAN доверяют CA (инструкция в DEPLOYMENT.md).
-3. **vpn/self-signed**: self-signed с инструкцией доверия; HSTS не включается до подтверждения доверия.
+1. **public (целевой)**: домен + автоматические сертификаты ACME (Let's Encrypt/ZeroSSL) через Caddy; **HSTS включается только здесь** — при корректном домене и валидном сертификате. Конкретный домен определяется при развёртывании (этап 22).
+2. **lan/vpn (доверенные сертификаты)**: внутренний CA Caddy (`tls internal`) или собственный доверенный сертификат; клиенты LAN/VPN доверяют CA (инструкция в DEPLOYMENT.md). **HSTS не включается** (нет публичного домена/доверенной цепочки).
+3. **dev без домена**: `tls internal`, локальный запуск не блокируется отсутствием домена; HSTS выключен.
 
-Минимум TLS 1.2 (рекомендовано 1.3), современные cipher suites по умолчанию Caddy. Сертификаты/ключи — вне репозитория, права 0600.
+Обязательные способы доступа: локальная сеть, VPN, интернет — все через Caddy. Минимум TLS 1.2 (рекомендовано 1.3), современные cipher suites по умолчанию Caddy. Сертификаты/ключи — вне репозитория, права 0600.
+
+**Инвариант HSTS:** заголовок `Strict-Transport-Security` присутствует только в public-сайте с валидным доменом/сертификатом; в LAN/dev/internal-CA конфигурациях он отсутствует (условные примеры — DEPLOYMENT.md §4, §13 ниже).
 
 ## 4. Пароли: Argon2id
 
@@ -117,9 +119,11 @@ Redis token-bucket (счётчики эфемерны; при потере Redis
 
 ## 13. Security Headers (Caddy, иллюстративно)
 
+Базовые заголовки применяются во всех режимах; **HSTS добавляется только в public-сайте** (условно, см. DEPLOYMENT.md §4):
+
 ```
+# базовый набор (все режимы):
 header {
-  Strict-Transport-Security "max-age=31536000; includeSubDomains"   # режим public
   X-Content-Type-Options "nosniff"
   Referrer-Policy "strict-origin-when-cross-origin"
   Permissions-Policy "camera=(), microphone=(), geolocation=()"
@@ -127,6 +131,9 @@ header {
   X-Frame-Options "DENY"
   -Server
 }
+
+# ТОЛЬКО public-сайт с валидным доменом/сертификатом:
+header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 ```
 
 - `style-src 'unsafe-inline'` — необходимость MUI/Emotion; компенсация: строгий script-src, отсутствие inline-скриптов.
@@ -135,14 +142,14 @@ header {
 
 ## 14. Управление секретами
 
-- Секреты: `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET`, `INTERNAL_HOOK_TOKEN`, bootstrap admin password, (optional) ONLYOFFICE JWT secret.
-- Хранение: `deploy/secrets/*.env` (chmod 600, gitignore) или docker secrets; в репозиторий не попадают; `.env.example` — только placeholders.
-- Ротация: JWT (kid grace), PG/Redis пароли (окно обслуживания), API keys (пересоздание), refresh (отзыв семейств). Процедура — DEPLOYMENT.md §8.
+- Секреты: `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET`, `INTERNAL_HOOK_TOKEN`, bootstrap admin password, `RESTIC_PASSWORD`/`RESTIC_REPOSITORY` + SSH-ключ offsite (D-041), (optional) ONLYOFFICE JWT secret.
+- Хранение: `deploy/secrets/*.env` (chmod 600, gitignore) или docker secrets; в репозиторий не попадают; `.env.example` — только placeholders. Ключ restic — офлайн-копия в менеджере паролей (вне бэкапов).
+- Ротация: JWT (kid grace), PG/Redis пароли (окно обслуживания), API keys (пересоздание), refresh (отзыв семейств), restic key (по процедуре с перешифровкой). Процедура — DEPLOYMENT.md §8.
 - Логи: маскирование паролей, токенов, ticket, Authorization; structured logging с whitelist полей.
 
 ## 15. Аудит (обязательные события)
 
-auth.login success/fail, auth.lockout, auth.refresh_reuse, password.change, apikey.create/revoke, session.revoke, file.download (батчинг), file.trash/restore/purge, file.move/rename, job.create/cancel/retry, plugin.install/activate/disable/update/uninstall, settings.update, user.create/update/unlock, backup.create/verify/restore, update.apply/rollback, admin.denied, scan.blocked.
+auth.login success/fail, auth.lockout, auth.refresh_reuse, password.change, apikey.create/revoke, session.revoke, file.download (батчинг), file.trash/restore/purge, file.move/rename, job.create/cancel/retry, plugin.install/activate/disable/update/uninstall, settings.update, user.create/update/unlock, backup.create/verify/restore (включая offsite), update.apply/rollback, admin.denied, scan.blocked.
 
 Запись: actor (user/api_key/system), action, target, result, ip, user_agent, request_id, payload (без секретов). Append-only (DATABASE.md §4). Запрос аудита — admin API.
 
@@ -158,7 +165,7 @@ auth.login success/fail, auth.lockout, auth.refresh_reuse, password.change, apik
 - Пиннинг версий образов (digest) и зависимостей (lock-файлы); `latest` в production запрещён.
 - CI: `pip-audit` (Python), `npm audit` (frontend) — dev-инструменты безопасности (обоснование в DECISIONS D-025); критические уязвимости блокируют релиз.
 - Сканирование образов (trivy — optional dev-инструмент, предложен) на этапе 21/22.
-- Обновления инструментов конвертации (Ghostscript, LibreOffice и т.д.) — через UPDATE_MANAGEMENT.md с backup-first.
+- Обновления инструментов конвертации (Ghostscript, LibreOffice, ImageMagick и т.д.) — через UPDATE_MANAGEMENT.md с backup-first.
 
 ## 18. Bootstrap и первый запуск
 
@@ -166,18 +173,20 @@ auth.login success/fail, auth.lockout, auth.refresh_reuse, password.change, apik
 2. Миграции, каталоги хранилища, права.
 3. CLI bootstrap-admin (идемпотентно): первый admin, пароль из секрета/интерактивно; принудительная смена при первом login — рекомендована (settings).
 4. Регистрация закрыта; создание пользователей — admin API.
-5. Smoke-чеклист безопасности DEPLOYMENT.md §10.
+5. Smoke-чеклист безопасности DEPLOYMENT.md §9–10.
 
 ## 19. Чеклист приёмки безопасности (этап 21)
 
 - [ ] Порты PG/Redis/tusd/workers не доступны извне (тест сканирования).
-- [ ] TLS работает во всех заявленных режимах; HSTS где включён.
+- [ ] TLS: целевой public+ACME работает; LAN/VPN доверенные сертификаты работают; dev без домена запускается.
+- [ ] **HSTS присутствует только в public-режиме** и отсутствует в LAN/dev/internal-CA (негативный тест заголовка).
 - [ ] Argon2id параметры соответствуют; пароли не в логах.
 - [ ] Refresh rotation + reuse detection протестированы (включая параллельные запросы).
 - [ ] API key scopes: матрица доступа проверена автотестами (IDOR-негативные тесты).
 - [ ] WS ticket одноразовый, TTL, маскирование в логах.
 - [ ] Rate limits и lockout срабатывают; ответы без enumerate.
 - [ ] CORS/CSRF/headers проверены; CSP не ломает UI; preview sandbox.
+- [ ] **ClamAV fail-closed**: недоступность/ошибка/недостоверный результат → файл quarantined, конвертация/скачивание запрещены; clean → обработка; угроза → quarantine+событие; повтор после восстановления; off запрещён в production-профиле.
 - [ ] Sandbox: попытка выхода за workdir/сеть блокируется и классифицируется.
 - [ ] Аудит покрывает §15; append-only права подтверждены.
 - [ ] pip-audit/npm audit без критических уязвимостей.

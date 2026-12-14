@@ -305,7 +305,7 @@ frontend/src/
   3. Последние задачи: таблица 5 строк (статус-чипы, прогресс) → ссылка Task Manager.
   4. Ресурсы: sparkline CPU/RAM/disk (SVG, токены) → ссылка System Resources.
   5. Последние уведомления: 3 шт. → Notifications.
-  6. Статус бэкапа (admin): последний успешный, возраст → System Overview.
+  6. Статус бэкапа (admin): последний успешный local + offsite, возраст → System Overview.
 - **Данные:** GET /system/overview, /jobs?limit=5, /notifications?limit=3, /files (counts), WS job.*/notification.created/system.resource_sample.
 - **Действия:** quick convert, переходы, dismiss уведомлений.
 - **Состояния:** skeleton карточек; empty («Загрузите первый файл»); degraded-баннер.
@@ -380,7 +380,7 @@ frontend/src/
 - **Внешний вид:** тема (light/dark/system карточки), плотность (comfortable/compact), язык (ru, v1).
 - **Конвертация:** профиль по умолчанию (один из 4 профилей QA), приоритет по умолчанию, поведение после успеха (уведомление/скачивание).
 - **Уведомления:** switches по типам (job_done, job_failed, batch_done, quarantine, resource_alert, backup_failed, update_available, plugin_error).
-- **Система (admin):** ресурсный профиль (preset/custom формы с валидацией), лимиты семейств, retention (корзина/события/бэкапы), расписание бэкапов, ClamAV mode, suspicious policy, sanitize toggle; каждое изменение — confirm + аудит-подсказка.
+- **Система (admin):** ресурсный профиль (preset/custom формы с валидацией), лимиты семейств, retention (корзина/события/бэкапы), расписание бэкапов + offsite-репозиторий, ClamAV mode (required/on; off только dev, запрещён в production), veraPDF toggle, suspicious policy, sanitize toggle; каждое изменение — confirm + аудит-подсказка.
 - **Безопасность (admin):** CORS allowlist, rate limits, TLS-режим (read-only инфо), блокировки пользователей (unlock), обновления (check/apply → Update flow).
 - **Данные:** /auth/me, /auth/sessions, /auth/api-keys, /settings, /notifications/preferences, /users; мутации PATCH с аудитом.
 - **Состояния:** несохранённые изменения — blocker; ошибки валидации inline; admin-секции скрыты для user.
@@ -390,9 +390,9 @@ frontend/src/
 - **Назначение:** здоровье и состояние платформы (admin — полно; user — базовое).
 - **Макет:** сетка статус-карточек + секции.
 - **Блоки:**
-  1. Сервисы: api/postgres/redis/tusd/workers/caddy — статус-чипы (CheckCircle/Error), версии, uptime.
+  1. Сервисы: api/postgres/redis/tusd/workers/caddy/clamav — статус-чипы (CheckCircle/Error), версии, uptime; clamd down → critical (fail-closed).
   2. Очереди: depth по семействам, running/effective concurrency, dispatch latency.
-  3. Бэкапы: последний набор (kind, время, verified), следующий запуск, результат drill; кнопка Manual backup (admin).
+  3. Бэкапы: последний набор (kind, время, verified) local + offsite (restic check), следующий запуск, результат local/offsite drill; кнопка Manual backup (admin).
   4. Обновления: текущая версия, available, статус последнего обновления/rollback; Update flow (admin).
   5. Плагины: health-сводка, quarantined-алерты.
   6. Последние ошибки: хвост audit/error событий (admin) с request_id.

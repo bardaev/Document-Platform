@@ -1,6 +1,6 @@
 # FILE_SECURITY.md — Безопасность файлов
 
-Версия: 1.0 (ЭТАП 0). Принципы: Security-first, Quality-first, Storage-first. Проверка файлов — обязательный этап между загрузкой и доступностью; конвертация непроверенного файла запрещена.
+Версия: 1.1 (ЭТАП 0, уточнения 2026-12-14). Принципы: Security-first, Quality-first, Storage-first. Проверка файлов — обязательный этап между загрузкой и доступностью; конвертация непроверенного файла запрещена. ClamAV включён в целевую конфигурацию, поведение **fail-closed** (Q-006/D-017).
 
 ---
 
@@ -8,19 +8,20 @@
 
 ```
 tus finish → SHA256 (stream) → quarantine → scan job (maintenance)
-  → структурные проверки + сигнатура + активный контент + ClamAV (optional)
+  → структурные проверки + сигнатура + активный контент + ClamAV (целевой required)
   → clean: promote → objects, file.ready
-  → infected/suspicious: карантин по политике, уведомление, без promote
+  → infected/suspicious: карантин, уведомление, событие, без promote
+  → error/недоступность сканера: FAIL-CLOSED — остаётся quarantined, конвертация запрещена, retry
 ```
 
-Файл в статусе `quarantined` недоступен для скачивания/конвертации (кроме admin-разбора). Сканирование — фоновая задача (не в HTTP-запросе), потоковое, с таймаутом 600 с и лимитами памяти.
+Файл в статусе `quarantined` недоступен для скачивания/конвертации (кроме admin-разбора) и **остаётся в карантине до завершения обязательных проверок**. Сканирование — фоновая задача (не в HTTP-запросе), потоковое, с таймаутом 600 с и лимитами памяти. Структурные проверки выполняются независимо от наличия антивируса.
 
 ## 2. Валидация при загрузке (pre-create / post-finish)
 
 1. **Размер**: declared ≤ глобальный cap (5 GiB) и per-family cap; фактический после finish сверяется с declared (расхождение > 1% → validation-ошибка, сессия отменяется).
 2. **Имя файла**: sanitize — запрет `/`, `\`, `\0`, управляющих символов; Unicode NFC; длина ≤ 255; обрезка пробелов/точек по краям; имя никогда не используется как путь FS (объекты — по SHA256, traversal невозможен по построению).
 3. **Сигнатура vs расширение**: MIME определяется по байтам (§3); расхождение с `declared_ext` — предупреждение в scan_report; исполняемые типы (PE/ELF/scripts) вне заявленной матрицы → block.
-4. **Квоты/admission**: RESOURCE_MANAGEMENT.md §7.
+4. **Квоты/admission**: RESOURCE_MANAGEMENT.md §7 (включая отказ при недоступности clamd в required-режиме).
 
 ## 3. Таблица сигнатур (основные)
 
@@ -36,7 +37,7 @@ tus finish → SHA256 (stream) → quarantine → scan job (maintenance)
 | ZIP-контейнеры | `50 4B 03 04` | docx/xlsx/pptx: `[Content_Types].xml`; odt/ods/odp: `mimetype`; epub: `mimetype`+`META-INF/container.xml` |
 | OLE (doc/xls/ppt) | `D0 CF 11 E0 A1 B1 1A E1` | |
 | RTF | `7B 5C 72 74 66` ({\rtf) | |
-| SVG | XML-текст с `<svg` | только после sanitization (§6) |
+| SVG | XML-текст с `<svg` | только после sanitization (§5) |
 | TXT/MD/CSV/RST | эвристика текста (UTF-8/валидность, доля управляющих символов) | |
 | HTML | XML/текст с тегами | preview sanitization; конвертация Pandoc без исполнения |
 
@@ -65,29 +66,32 @@ tus finish → SHA256 (stream) → quarantine → scan job (maintenance)
 | SVG script/on*/external entities/foreignObject | парсинг (defusedxml, D-016) | sanitization обязательна до растеризации; неочищаемый → block |
 | HTML script/iframe | парсинг | preview sanitization; конвертация без исполнения |
 | XXE / billion laughs (XML-форматы) | defusedxml (запрет DTD/entities) | block |
-| Вирусы/трояны | ClamAV (optional, §6) | infected → block + карантин |
+| Вирусы/трояны | **ClamAV (целевой required, §6)** | infected → block + карантин + событие |
 | Исполняемые файлы вне матрицы | сигнатура PE/ELF/MZ | block |
 
 Конвертеры запускаются в sandbox без сети и с отключённым исполнением макросов/скриптов; даже пропущенный активный контент не должен получить исполнение (эшелонированная защита).
 
-## 6. ClamAV (необязательный компонент, D-017)
+## 6. ClamAV (целевой компонент, required fail-closed, D-017)
 
-- Контейнер `clamav` (профиль compose `optional`), clamd TCP 3310 только внутренняя сеть; freshclam обновление баз по расписанию.
+- Контейнер `clamav` включён в целевую конфигурацию (compose default), clamd TCP 3310 только внутренняя сеть; freshclam обновление баз по расписанию; health-check clamd.
 - Сканирование: `INSTREAM` потоково чанками (без загрузки файла в RAM), таймаут 120 с, размер ≤ cap.
-- Режимы (`security.clamav.mode`): `off` (default для Personal Server) → `scan_status=skipped`, структурные проверки всё равно выполняются; `on` → обязательное сканирование; `required` → при недоступности clamd новые файлы не принимаются (admission 503).
-- `clamav.on_error`: `allow_with_warning` (default) | `block`. Ошибка сканирования → `scan_status=error`, политика по настройке, alert.
+- **Режимы (`security.clamav.mode`)**:
+  - `required` (**целевой/production default**): ClamAV обязателен. Файл остаётся в quarantine до завершения обязательных проверок; успешное сканирование разрешает дальнейшую обработку; обнаружение угрозы → quarantine + событие. Недоступность clamd → admission отклоняет новые загрузки (503), уже загруженные файлы остаются quarantined; конвертация/скачивание запрещены до успешного сканирования.
+  - `on`: сканирование обязательно для обработки; приём загрузок не блокируется при недоступности сканера, но файлы остаются в карантине до успешного сканирования (fail-closed processing).
+  - `off`: **только dev/test**; `scan_status=skipped`; структурные проверки обязательны всегда; в production-профиле запрещён (валидация settings отклоняет off).
+- **Fail-closed (обязательно):** ошибка сканирования, недоступность сканера или невозможность получить достоверный результат НЕ разрешают конвертацию. Файл остаётся quarantined (`scan_status=error/pending`), выполняется retry с backoff + alert; после восстановления сканера проверка повторяется (авто-retry по восстановлению health + admin `POST /files/{id}/rescan`). Настройка `on_error=allow_with_warning` **удалена** как противоречащая требованию.
 - Результат: имя угрозы в scan_report (без содержимого файла), событие `file.scan_failed`/notification `quarantine_detected`, аудит `scan.blocked`.
 
 ## 7. Карантин и политики
 
 Статусы: `files.status=quarantined` + `scan_status ∈ pending|scanning|clean|infected|suspicious|skipped|error`.
 
-- **clean/skipped** → promote в objects, `status=ready`, событие `file.ready`.
-- **infected** → остаётся в `quarantine/<sha>`, скачивание/конвертация запрещены (403 `scan_blocked`), уведомление admin/user, retention 30 дней → purge (аудит).
+- **clean** (и `skipped` только в dev/off-режиме) → promote в objects, `status=ready`, событие `file.ready`. В required-режиме `skipped` невозможен: отсутствие достоверного результата = fail-closed.
+- **infected** → остаётся в `quarantine/<sha>`, скачивание/конвертация запрещены (403 `scan_blocked`), уведомление admin/user, событие, retention 30 дней → purge (аудит).
 - **suspicious** → default block до разбора; admin: `POST /files/{id}/rescan` или явное release (аудит `file.release`, событие) либо purge. Настройка `security.suspicious_policy=block|warn_allow`.
-- **error** → retry scan (transient), после 3 попыток — block + alert.
-- Sanitization (optional, `security.sanitize_pdf=true`): `mutool clean -sanitize` (удаление JS/embedded/launch) создаёт **новый объект**; исходник остаётся в карантине; результат помечается `sanitized=true` в scan_report. Для SVG — очистка скриптов/событий/внешних ссылок перед растеризацией.
-- Повторное сканирование при обновлении баз ClamAV — по запросу admin (batch rescan), не автоматически в v1.
+- **error / недоступность сканера** → fail-closed: файл quarantined, конвертация запрещена; retry scan (transient) с backoff; после 3 попыток — block + alert critical; при восстановлении clamd — автоматический повтор проверки ожидающих файлов + admin rescan.
+- Sanitization (optional, `security.sanitize_pdf=true`): `mutool clean -sanitize` (удаление JS/embedded/launch) создаёт **новый объект**; исходник остаётся в карантине; результат помечается `sanitized=true` в scan_report и проходит полный scan. Для SVG — очистка скриптов/событий/внешних ссылок перед растеризацией.
+- Повторное сканирование при обновлении баз ClamAV — авто-retry ожидающих + admin batch rescan.
 
 ## 8. Производительность и лимиты сканирования
 
@@ -100,20 +104,29 @@ tus finish → SHA256 (stream) → quarantine → scan job (maintenance)
 
 - События: `file.quarantined`, `file.ready`, `file.scan_failed` (payload: scan_status, reason, threats).
 - Аудит: `scan.blocked`, `file.release`, `file.purge`, `scan.policy_change`.
-- Уведомления: `quarantine_detected` (severity error/warning), ссылка на файл и отчёт.
+- Уведомления: `quarantine_detected` (severity error/warning), `resource_alert` при недоступности clamd (critical), ссылка на файл и отчёт.
 - scan_report (jsonb в files): версии сигнатур/баз ClamAV, найденные флаги, verdict, sanitized, длительность.
 
 ## 10. Тесты (этапы 3/20/21)
 
 Фикстуры (безопасные тестовые образцы): EICAR, zip-bomb (малый архив с большим uncompressed), PDF с /JavaScript и /OpenAction, docm с пустым макросом, SVG со script/XXE, изображение с заявленными 100 MP+, файл с расхождением расширение/сигнатура, zip-slip пути, битый PDF.
 
-Проверки: классификация (clean/infected/suspicious/block), недоступность quarantined для download/convert, идемпотентность повторного finish/scan, потоковость (пик RAM скана ≤ лимита), таймауты, политики off/on/required, sanitization создаёт новый объект и не трогает исходник.
+Проверки: классификация (clean/infected/suspicious/block), недоступность quarantined для download/convert, идемпотентность повторного finish/scan, потоковость (пик RAM скана ≤ лимита), таймауты, sanitization создаёт новый объект и не трогает исходник.
+
+**Fail-closed сценарии (обязательны):**
+- clamd остановлен (required) → новая загрузка 503; уже загруженный файл quarantined; конвертация/скачивание запрещены.
+- Ошибка сканирования / таймаут clamd / недостоверный результат → файл quarantined, конвертация запрещена, retry + alert.
+- Восстановление clamd → авто-retry/rescan → clean → ready → конвертация разрешена.
+- Режим off отклоняется валидацией settings в production-профиле; структурные проверки выполняются в любом режиме.
+- infected → карантин + событие + уведомление; повторное сканирование после обновления баз.
 
 ## 11. Инварианты (чеклист)
 
-1. Ни один файл не становится `ready` без scan job (кроме явно настроенного skipped-режима — структурные проверки всё равно обязательны).
-2. Исходник неизменяем; sanitization — новый объект.
-3. Имя пользователя никогда не формирует путь FS.
-4. Полная распаковка/декодирование больших файлов в RAM запрещены.
-5. Карантин не отдаётся наружу; release — явное admin-действие с аудитом.
-6. Обновление политик — settings + аудит + событие; молчаливое ослабление запрещено.
+1. Ни один файл не становится `ready` без завершения обязательных проверок; в required-режиме отсутствие достоверного результата ClamAV = fail-closed (карантин), а не skipped.
+2. Ошибка/недоступность сканера никогда не разрешает конвертацию (fail-closed).
+3. Исходник неизменяем; sanitization — новый объект, проходящий полный scan.
+4. Имя пользователя никогда не формирует путь FS.
+5. Полная распаковка/декодирование больших файлов в RAM запрещены.
+6. Карантин не отдаётся наружу; release — явное admin-действие с аудитом.
+7. Структурные проверки обязательны независимо от антивируса.
+8. Обновление политик — settings + аудит + событие; молчаливое ослабление запрещено; off в production запрещён.

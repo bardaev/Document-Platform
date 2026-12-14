@@ -27,6 +27,20 @@
 - CI-сервисы: те же образы, что production (пиннинг); переменные — тестовые секреты.
 - Локальный запуск: `make test` (unit), `make test-integration` (compose up test-profile), `make test-e2e`, `make test-load`.
 
+### 2.1 Фактические команды этапа 1 (реализовано 2026-12-14)
+
+| Команда | Что выполняет |
+|---------|---------------|
+| `make lint` | ruff check (backend) + eslint (frontend) |
+| `make format-check` | ruff format --check |
+| `make typecheck` | mypy strict (app/) + tsc -b --noEmit (strict) |
+| `make test` | pytest backend/tests (28 тестов: health/config/request_id/logging/errors/telemetry/startup) + vitest frontend (9 тестов: MD3-токены/контраст, StartPage, routing) |
+| `make test-infra` | pytest tests/infra — реальные проверки: валидность compose (dev/test), топология/изоляция портов/отсутствие socket/privileged, smoke compose test-profile (запуск, healthchecks всех сервисов, SPA http/https без HSTS, 404 внутренних эндпоинтов снаружи, envelope через /api/*, internal readyz, порты 5432/6379 закрыты, publishers только у caddy), Worker-образ (uid 10001, манифест инструментов, hardened+network none), скрипт каталогов (tmp: создание/права/идемпотентность/dry-run/конфликты), гигиена секретов (.gitignore, tracked-файлы, gitleaks) |
+| `make secrets-check` | gitleaks-скан репозитория (пиннингованный образ v8.30.1) |
+| `make config-check` | check-env.sh + `docker compose config -q` обоих профилей |
+
+Smoke/worker-тесты требуют Docker и предварительного `make build`; при отсутствии предпосылок пропускаются с явной причиной (не отмечаются как пройденные). Integration/contract/migration/golden/E2E/load-пайплайны — на своих этапах; в CI этапа 1 не имитируются.
+
 ## 3. Unit-тесты (правила)
 
 - Каждый модуль: публичный интерфейс покрыт; внешние зависимости — моки/фейки (FS — tmp_path, БД — in-memory fake или test-PG для репозиториев).

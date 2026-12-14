@@ -1,6 +1,6 @@
 # DEPLOYMENT.md — Развёртывание
 
-Версия: 1.1 (ЭТАП 0, уточнения 2026-12-14). Инфраструктура создаётся на этапах 1 и 22; конфигурации ниже — **иллюстративные спецификации**, не рабочие файлы. Принцип: единственный публичный вход — Caddy; всё остальное изолировано. Целевой TLS-режим — public+ACME (Q-001); ClamAV включён (Q-006); offsite-бэкап обязателен (Q-005/D-041).
+Версия: 1.2 (ЭТАП 0, уточнения 2026-12-14; этап 1 реализован 2026-12-14). Инфраструктура создаётся на этапах 1 и 22; конфигурации §1–10 — **целевые спецификации**; фактическая инфраструктура этапа 1 и команды — **§11**. Принцип: единственный публичный вход — Caddy; всё остальное изолировано. Целевой TLS-режим — public+ACME (Q-001); ClamAV включён (Q-006); offsite-бэкап обязателен (Q-005/D-041).
 
 ---
 
@@ -30,6 +30,8 @@
 7. Каталог деплоя: `/opt/document-platform/deploy` (compose, Caddyfile, secrets).
 
 ## 3. Compose-топология
+
+**Этап 1 (фактически):** рабочие файлы — `deploy/compose/compose.yml` + `compose.dev.yml` / `compose.test.yml` (§11). Ядро этапа 1: caddy, api (каркас), postgres, redis. Сервисы tusd (этап 4), workers/scheduler (этап 6), clamav (этапы 3/20), onlyoffice/otel-collector (optional, этапы 17/20) **отложены до своих этапов** и не создаются как фиктивные сервисы; Worker-образ этапа 1 собирается и проверяется, но не запускается как сервис. Открытый вопрос для этапа 3/20: clamav в целевой топологии находится в internal-сети без egress — путь обновления баз freshclam (предзагрузка/отдельное сетевое исключение) требует решения на своём этапе; молча не изменяется.
 
 Сети: `edge` (caddy ↔ api ↔ tusd), `internal` (все сервисы; без выхода наружу для worker-конвертеров). Публикуется только `caddy: 80:80, 443:443`.
 
@@ -291,3 +293,53 @@ Restart policy: `unless-stopped`; healthcheck-зависимости через 
 - Ресурсы хоста/окружения обнаружены (Resource Discovery); protective ceilings/admin limits подобраны под окружение; адаптивное поведение подтверждено нагрузкой (этап 21, D-042).
 - Документация оператора: runbook RECOVERY.md §10, BACKUP_RESTORE.md §6, UPDATE_MANAGEMENT.md.
 - Секреты ротированы после первого развёртывания; bootstrap-пароль сменён.
+
+## 11. Фактическая инфраструктура этапа 1 (2026-12-14)
+
+### Созданные файлы
+
+| Файл | Назначение |
+|------|-----------|
+| `deploy/compose/compose.yml` | базовый стек: caddy/api/postgres/redis; сети edge/internal (`internal: true`); только caddy публикует 80/443; healthchecks; `depends_on: service_healthy`; restart `unless-stopped`; секреты — файлами (`secrets:`), не переменными |
+| `deploy/compose/compose.dev.yml` | dev-override: uvicorn `--reload` из bind-mount `backend/app`, DEBUG-логи |
+| `deploy/compose/compose.test.yml` | test-profile (D-037): проект `document-platform-test`, tmp-корень `/tmp/dp-test-storage`, уменьшенные лимиты, `restart: "no"` |
+| `deploy/Caddyfile` | dev/LAN: HTTP :80 + HTTPS localhost/127.0.0.1 (`tls internal`, `default_sni localhost`), **без HSTS**; security headers; `/healthz`, `/readyz`, `/metrics`, `/internal/*` → 404 наружу; `/api/*` → api:8000 (префикс сохраняется); SPA fallback + immutable-кэш assets |
+| `deploy/caddy/routes.caddy` | общий сниппет маршрутов; будущий tus-маршрут зафиксирован комментарием как `handle /files/tus/*` (НЕ `handle_path`, D-004) |
+| `deploy/Caddyfile.public.example` | целевой public+ACME шаблон (этап 22): домен из env, **HSTS только здесь** |
+| `deploy/scripts/secrets-init.sh` | идемпотентная генерация ЛОКАЛЬНЫХ dev-секретов (openssl rand, chmod 600, не перезаписывает) |
+| `deploy/scripts/check-env.sh` | проверка обязательных .env/секретов/dist/storage-root до запуска; сообщения без вывода значений |
+| `deploy/scripts/prepare-storage.sh` | идемпотентная подготовка каталогов (§2): dry-run, проверка существующих, не трогает содержимое; системный режим требует root; unprivileged-режим для тестов/dev |
+| `deploy/secrets/README.md`, `app.env.example` | шаблоны/правила; реальные секреты gitignored |
+| `backend/Dockerfile` | API-образ: python:3.12-slim-bookworm по digest, requirements.lock, uid 10001 |
+| `backend/workers/Dockerfile` | Worker-образ: debian:trixie-slim по digest, инструменты с пиннингом (README + манифест) |
+| `Makefile`, `.github/workflows/ci.yml`, `.gitignore`, `.env.example`, `README.md` | команды/CI/гигиена |
+
+### Команды (фактические)
+
+```bash
+make install && make secrets-init && cp .env.example .env
+make storage-init                 # sudo, системный путь /srv/document-platform
+make build                        # frontend/dist + api-образ + worker-образ
+make up / make ps / make logs / make down
+make config-check                 # check-env + compose config -q (dev и test)
+make test-infra                   # реальные infra-тесты (Docker)
+```
+
+Запуск одной командой после подготовки: `make up` (выполняет `config-check` перед стартом).
+
+### Проверено на этапе 1 (локально)
+
+- `compose up` (dev и test): все 4 сервиса healthy, порядок старта через health-условия.
+- Снаружи доступны только 80/443; 5432/6379 закрыты; runtime-publishers только у caddy.
+- SPA по http/https; `/healthz`/`/readyz`/`/metrics`/`/internal/*` снаружи 404; `/api/*` проксируется (envelope + request_id); internal `/readyz` честно сообщает `pending_checks` (PG/Redis/FS/clamd ещё не проверяются).
+- HSTS отсутствует в dev/LAN; public-шаблон с HSTS подготовлен отдельно.
+- Worker: uid 10001, инструменты на месте (манифест), работает при `--network none --cap-drop ALL --security-opt no-new-privileges:true`.
+- gitleaks: утечек нет; `.gitignore` покрывает env/секреты/ключи/данные/кэши.
+
+### Ограничения этапа 1 (честно)
+
+- Образы внешних сервисов запиннены digest; **transitive apt-зависимости Worker** не пиннятся поимённо, но зафиксированы в манифесте и сверяются тестом (полная воспроизводимость — через snapshot.debian.org при необходимости, см. `backend/workers/README.md`).
+- postgres/redis используют официальные entrypoint с su-exec: `no-new-privileges`/`cap_drop ALL` к ним не применяются (сломали бы drop привилегий); ужесточение — этап 22 (custom images).
+- Системная подготовка `/srv/document-platform` требует явного `sudo make storage-init`; в среде без sudo скрипт проверен в безопасном временном каталоге (включая повторный запуск и dry-run).
+- ClamAV/tusd/workers/scheduler/onlyoffice/otel-collector не входят в стек этапа 1 (границы этапов); фиктивные сервисы не создаются.
+- CI подготовлен (`.github/workflows/ci.yml`); все его проверки выполнены локально и зелёные; прогон на GitHub — после публикации ветки.

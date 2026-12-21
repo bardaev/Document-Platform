@@ -60,8 +60,25 @@ services:
       DP_LOG_LEVEL: ${DP_LOG_LEVEL:-INFO}
       DP_STORAGE_ROOT: /srv/document-platform
       DP_OTEL_ENABLED: ${DP_OTEL_ENABLED:-false}
+      DP_DB_HOST: postgres
+      DP_DB_PORT: "5432"
+      DP_DB_NAME: ${POSTGRES_DB:-document_platform}
+      DP_DB_USER: app_rw
+      DP_DB_PASSWORD_FILE: /run/secrets/app_rw_password
+      DP_DB_MIGRATOR_USER: app_migrator
+      DP_DB_MIGRATOR_PASSWORD_FILE: /run/secrets/app_migrator_password
+    secrets:
+      - app_rw_password
+      - app_migrator_password
     volumes:
+      # API access matrix (STORAGE.md §1): read-only domain dirs, writable logs.
+      # work/backups are NOT mounted into api (Worker/Backup Manager only).
       - ${DP_STORAGE_ROOT:-/srv/document-platform}/logs:/srv/document-platform/logs
+      - ${DP_STORAGE_ROOT:-/srv/document-platform}/staging/uploads:/srv/document-platform/staging/uploads:ro
+      - ${DP_STORAGE_ROOT:-/srv/document-platform}/objects:/srv/document-platform/objects:ro
+      - ${DP_STORAGE_ROOT:-/srv/document-platform}/quarantine:/srv/document-platform/quarantine:ro
+      - ${DP_STORAGE_ROOT:-/srv/document-platform}/trash:/srv/document-platform/trash:ro
+      - ${DP_STORAGE_ROOT:-/srv/document-platform}/metadata:/srv/document-platform/metadata:ro
     networks:
       - edge
       - internal
@@ -78,12 +95,16 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # Container healthcheck = liveness. Operational readiness is /readyz
+    # (real PostgreSQL + storage checks); migrations are an explicit operator
+    # step (make migrate), never automatic at startup — so readyz cannot be
+    # the container gate before the schema exists.
     healthcheck:
       test:
         - CMD
         - python
         - -c
-        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3); sys.exit(0 if r.status==200 else 1)"
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3); sys.exit(0 if r.status==200 else 1)"
       interval: 15s
       timeout: 5s
       retries: 5
@@ -101,6 +122,10 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-document_platform}
     secrets:
       - pg_password
+      - app_rw_password
+      - app_migrator_password
+      - app_ro_password
+      - backup_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
     networks:
@@ -162,3 +187,11 @@ secrets:
     file: ../secrets/pg_password
   redis_password:
     file: ../secrets/redis_password
+  app_rw_password:
+    file: ../secrets/app_rw_password
+  app_migrator_password:
+    file: ../secrets/app_migrator_password
+  app_ro_password:
+    file: ../secrets/app_ro_password
+  backup_password:
+    file: ../secrets/backup_password

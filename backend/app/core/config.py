@@ -2,8 +2,7 @@
 
 Configuration is separated from secrets: non-secret runtime configuration comes
 from DP_* environment variables; secrets are delivered as files (deploy/secrets)
-and are never logged. Stage 1 has no database/auth settings yet — they arrive
-with their subsystems (stages 2/5) and extend Settings here.
+and are never logged. Settings stores secret FILE PATHS only, never values.
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["dev", "test", "prod"]
@@ -29,7 +28,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "Document Platform"
-    version: str = "0.1.0"
+    version: str = "0.2.0"
     environment: Environment = "dev"
     log_level: str = "INFO"
     storage_root: Path = Path("/srv/document-platform")
@@ -38,6 +37,26 @@ class Settings(BaseSettings):
     otel_enabled: bool = False
     otel_service_name: str = "document-platform-api"
     otel_exporter_otlp_endpoint: str | None = None
+
+    # PostgreSQL (stage 2). Runtime connects as app_rw; migrations as app_migrator.
+    # Passwords are read from secret files at engine creation, never stored here.
+    db_host: str = "postgres"
+    db_port: int = Field(default=5432, ge=1, le=65535)
+    db_name: str = "document_platform"
+    db_user: str = "app_rw"
+    db_password_file: Path | None = None
+    db_migrator_user: str = "app_migrator"
+    db_migrator_password_file: Path | None = None
+    db_pool_size: int = Field(default=5, ge=1, le=100)
+    db_max_overflow: int = Field(default=5, ge=0, le=100)
+    db_pool_timeout_s: int = Field(default=30, ge=1, le=300)
+    db_echo: bool = False
+
+    # Bootstrap-admin CLI (stage 2): username + password via secret file,
+    # environment (SecretStr, masked in repr) or interactive prompt.
+    bootstrap_admin_username: str | None = None
+    bootstrap_admin_password_file: Path | None = None
+    bootstrap_admin_password: SecretStr | None = None
 
     @field_validator("log_level")
     @classmethod

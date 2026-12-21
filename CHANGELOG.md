@@ -10,8 +10,39 @@
 ## [Unreleased]
 
 ### Planned
-- Этап 2: база данных (SQLAlchemy 2, Alembic, роли/права, settings defaults) — после подтверждения этапа 1.
-- Этапы 3–22: см. IMPLEMENTATION_PLAN.md.
+- Этап 3: Storage Manager — после независимой приёмки этапа 2.
+- Этапы 4–22: см. IMPLEMENTATION_PLAN.md.
+
+## [0.2.1] - 2026-12-21
+
+### Fixed — ЭТАП 2: замечания независимой проверки (PR #2, ветка stage/2-database)
+- **Events append-only (DATABASE §3.11):** миграция 0001 — app_rw на events: SELECT/INSERT + column-level `UPDATE (published_at)`; табличные UPDATE/DELETE отозваны (табличный UPDATE переопределял бы колонковый). DELETE зарезервирован за retention-механизмом своего этапа. Интеграционные тесты (6): INSERT/SELECT/UPDATE published_at разрешены; UPDATE type/payload и DELETE запрещены; остальные права app_rw и права app_migrator/app_ro/backup не нарушены; каталожные проверки has_table_privilege/has_column_privilege.
+- **Уникальность корневых папок (DATABASE §3.4):** `uq_folders_owner_parent_name` — `NULLS NOT DISTINCT` (PG17) в модели, миграции и реальной схеме; дубликаты корневых папок одного владельца отклоняются. Тесты (4 + каталог): дубликат в корне отклонён; разные имена в корне разрешены; одинаковые имена под разными родителями и у разных владельцев разрешены; downgrade проверен cycle-тестом.
+- **Bootstrap-admin конфликт username:** существующий admin → идемпотентный успех без изменений; существующий пользователь с ролью user → ненулевой код и сообщение о конфликте; существующая запись (роль/хеш) не изменяется. Тесты: повтор admin без изменения hash; конфликт с user-ролью → ошибка, запись без изменений; создание нового admin с Argon2id-верификацией сохранено.
+- Документация: DATABASE §3.4/§3.11 (фактические механизмы), TESTING §6, IMPLEMENTATION_PLAN (статус этапа 2), комментарий db-roles.sh о per-migration исключениях append-only.
+
+## [0.2.0] - 2026-12-21
+
+### Added — ЭТАП 2: База данных (ветка stage/2-database, подготовлен к независимой проверке)
+- **Полная ORM-схема по DATABASE.md** (SQLAlchemy 2, `Mapped`/`mapped_column`, mypy strict): 22 таблицы, 11 PostgreSQL ENUM; модели по логическим модулям (`auth`, `storage`, `files`, `jobs`, `events`, `audit`, `plugins`, `resources`, `backup`, settings в `core`), единый metadata (`app/models.py`). UUID PK с `gen_random_uuid()`, BIGSERIAL (events/audit_log/resource_samples/job_attempts), JSONB/INET/pg_lsn (кастомный тип `PG_LSN`)/timestamptz/text[]; все FK с RESTRICT/CASCADE по спецификации; циклический FK files→jobs и deferrable `plugins.active_version_id` (INITIALLY DEFERRED) создаются через ALTER; CHECK/UNIQUE/partial unique indexes (включая `ux_files_ready_name` с `NULLS NOT DISTINCT` — усиление для корневой папки, зафиксировано в DATABASE §3.6); server defaults. D-042-таблицы (`resource_budget_history`, `resource_usage_stats`) и почасовые агрегаты (`resource_samples_hourly`) включены.
+- **Alembic**: `backend/alembic.ini` + `migrations/env.py` (URL из Settings/секрет-файла, не в ini — исключает interpolation-ошибки и утечку пароля в traceback); единственная линейная миграция `0001_initial_schema` (один head); гранты ролям внутри миграции; downgrade снимает FK/таблицы/ENUM; повторный upgrade — no-op; `create_all` при старте API не используется.
+- **Роли PostgreSQL** (`deploy/scripts/db-roles.sh`, bootstrap от администратора БД отдельно от миграций): `app_rw` (доменные SELECT/INSERT/UPDATE/DELETE + последовательности; **без UPDATE/DELETE на audit_log**; без DDL), `app_migrator` (DDL, только Alembic), `app_ro` (SELECT), `backup` (SELECT + SELECT последовательностей, без nextval/записи/DDL); все `NOSUPERUSER NOCREATEDB NOCREATEROLE`; пароли из файлов `/run/secrets/*_password` (не в argv/SQL); `ALTER DEFAULT PRIVILEGES` для будущих таблиц; гранты применяются к целевой БД (POSTGRES_DB контейнера).
+- **Подключение/конфигурация**: Settings расширен `DP_DB_*` (runtime app_rw / migrator app_migrator, размеры пулов); секреты только из файлов (`core/secrets.py`), значения не в repr/логах; async engine/session для API и sync для Worker/миграций (один драйвер psycopg3, D-003); lifecycle пулов в lifespan (dispose при остановке); недоступность БД → честный error в readyz.
+- **readyz**: реальные проверки PostgreSQL (SELECT 1) и каталогов хранения (`core/storage_check.py`: наличие/доступность, запись только logs); redis/clamd — явно pending. Container-healthcheck api = liveness (миграции — явный шаг оператора, не автоматический).
+- **CLI** (`python -m app.cli`): `migrate`/`current`/`heads` (Alembic как app_migrator), `seed-settings` (идемпотентно, `ON CONFLICT DO NOTHING`, подсчёт inserted по before/after — rowcount psycopg для ON CONFLICT недостоверен), `bootstrap-admin` (Argon2id D-007 m=65536/t=3/p=4; пароль из secret-файла/env/интерактивно; `make bootstrap-admin` монтирует `deploy/secrets/bootstrap_admin_password` как secret; идемпотентно; верификация роли и хеша после создания; валидация username), `check-storage` (host-side, полный список каталогов).
+- **Seed defaults** (`core/settings_defaults.py`): значения из действующих документов — resources.mode=adaptive, protective per-job caps (RESOURCE §3), ceilings=null/auto, reserves/thresholds (RESOURCE §13), retention (DATABASE §7), security.clamav.mode=required, security.verapdf.enabled=true, qa.* (QUALITY §7), quota.user_bytes=null (STORAGE), backup.offsite.required=true (D-041). Retention-задачи не реализованы (границы этапа).
+- **Compose/секреты**: api — DP_DB_* + секреты app_rw/app_migrator; postgres — секреты 4 ролей; test-profile — отдельная БД `document_platform_test`, mount `tests/db`, все 4 роли для role-тестов; PostgreSQL без опубликованного порта, internal-сеть сохранена; `secrets-init`/`check-env` расширены; `.env.example` — DB-параметры и DP_API_UID/GID для tmp-корня.
+- **Makefile/CI**: `db-roles`, `migrate`, `db-current`, `db-heads`, `seed-settings`, `bootstrap-admin`, `check-storage`, `test-db` (self-contained на реальном PG17); CI job `database`; lint покрывает migrations и tests/db.
+- **Тесты**: unit backend 73 (metadata/типы/defaults, DB-config/секреты, Argon2id, seed-значения, storage-check, CLI; health-тесты этапа 1 обновлены под реальные проверки); `tests/db` 32 на реальном PostgreSQL 17 (migration/constraint/role/seed/bootstrap/downgrade-upgrade cycle). Зависимости: sqlalchemy[asyncio] 2.1.10, alembic 1.20.1, psycopg[binary,pool] 3.3.10, argon2-cffi 25.1.0 — точные пины + requirements.lock.
+
+### Verified (фактически выполнено локально)
+- backend: ruff ✓, ruff format ✓, mypy strict ✓ (38 файлов), pytest 73/73 ✓; frontend: eslint/tsc/vitest/build ✓ (без изменений); infra: 45/45 ✓ (smoke обновлён: db-roles+migrate перед проверками).
+- DB (реальный PG17, compose test-profile): upgrade на чистой БД ✓; 22 таблицы + 11 ENUM + индексы/constraints в pg_catalog ✓; один head ✓; downgrade base ✓; повторный upgrade ✓; сохранность данных при повторном upgrade ✓; constraint-тесты реальным SQL ✓; права всех 4 ролей подключением ✓ (audit append-only, без DDL у runtime, без superuser, default privileges); seed идемпотентен ✓; bootstrap-admin идемпотентен + верификация ✓.
+
+### Notes
+- Этап 3 не начат. Storage Manager/tus/auth API/JWT/Celery/Job Manager/Outbox/WS/плагины/конвертация/frontend-страницы/retention jobs/backup manager/Resource Manager не реализованы и не имитируются. Стек, 12 принципов, Modular Monolith, ADR, нумерация этапов сохранены.
+- Уточнения документов (согласованы заданием этапа 2): DATABASE §3.1 — bootstrap-admin CLI создаётся на этапе 2, интеграция с auth — этап 5; DATABASE §3.6 — `NULLS NOT DISTINCT` для уникальности имён готовых файлов в корне; PROJECT/IMPLEMENTATION_PLAN — актуальный статус этапов 1–2 (CI этапа 1 на GitHub: success).
+- Ограничения (честно): «копия production-данных» — детерминированный seed-датасет + полный downgrade/upgrade-цикл (production-БД ещё нет, N-1→N проверка появится с первой реальной миграцией); PG17 RESTRICT поднимает SQLSTATE 23503 (ForeignKeyViolation) — проверено эмпирически; nextval требует USAGE — backup/app_ro получили только SELECT на последовательности.
 
 ## [0.1.0] - 2026-12-14
 

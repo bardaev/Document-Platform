@@ -1,5 +1,6 @@
-# Document Platform — stage 1 infrastructure commands.
+# Document Platform — stage 1–2 commands.
 # Run `make help` for the overview. All targets perform real actions.
+# Migrations are NEVER run automatically by `make up` (explicit operator step).
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
@@ -17,8 +18,9 @@ COMPOSE_TEST := docker compose --env-file .env -f deploy/compose/compose.yml -f 
 
 GITLEAKS_IMAGE := zricethezav/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
 
-.PHONY: help install lint format-check typecheck test test-infra frontend-build build build-worker \
-        up down ps logs config-check secrets-init secrets-check storage-init clean
+.PHONY: help install lint format-check typecheck test test-infra test-db frontend-build build build-worker \
+        up down ps logs config-check secrets-init secrets-check storage-init clean \
+        db-roles migrate db-current db-heads seed-settings bootstrap-admin check-storage
 
 help: ## Show available commands
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -31,12 +33,12 @@ install: ## Install backend (venv + locked deps) and frontend (npm ci) dependenc
 	$(PIP) install -r backend/requirements.lock
 	cd frontend && npm ci --no-audit --no-fund
 
-lint: ## Ruff (backend) + ESLint (frontend)
-	cd backend && ../$(RUFF) check app tests
+lint: ## Ruff (backend + migrations + root tests) + ESLint (frontend)
+	cd backend && ../$(RUFF) check app tests migrations ../tests/infra ../tests/db
 	cd frontend && npx eslint .
 
-format-check: ## Ruff format check (backend)
-	cd backend && ../$(RUFF) format --check app tests
+format-check: ## Ruff format check (backend + migrations + root tests)
+	cd backend && ../$(RUFF) format --check app tests migrations ../tests/infra ../tests/db
 
 typecheck: ## mypy strict (backend) + tsc strict (frontend)
 	cd backend && ../$(MYPY)
@@ -48,6 +50,43 @@ test: ## Backend unit tests + frontend unit tests
 
 test-infra: ## Infrastructure tests (compose config/smoke, ports, worker, storage script, secrets) — requires Docker
 	$(PYTEST) tests/infra -q
+
+db-roles: ## Bootstrap PostgreSQL roles as DB admin (idempotent; before migrations)
+	@test -f .env || cp .env.example .env
+	bash deploy/scripts/db-roles.sh $(COMPOSE_DEV)
+
+migrate: ## Run Alembic migrations as app_migrator (explicit; never part of `up`)
+	$(COMPOSE_DEV) run --rm api python -m app.cli migrate
+
+db-current: ## Show current migration revision
+	$(COMPOSE_DEV) run --rm api python -m app.cli current
+
+db-heads: ## Show migration heads (must be exactly one)
+	$(COMPOSE_DEV) run --rm api python -m app.cli heads
+
+seed-settings: ## Idempotent initial settings defaults (never resets admin changes)
+	$(COMPOSE_DEV) run --rm api python -m app.cli seed-settings
+
+bootstrap-admin: ## Create first admin (ARGS="--username X"; password: deploy/secrets/bootstrap_admin_password, chmod 600)
+	@test -s deploy/secrets/bootstrap_admin_password || { echo "ERROR: create deploy/secrets/bootstrap_admin_password first (openssl rand -base64 24 > deploy/secrets/bootstrap_admin_password && chmod 600 deploy/secrets/bootstrap_admin_password)" >&2; exit 1; }
+	$(COMPOSE_DEV) run --rm \
+		-v $(CURDIR)/deploy/secrets/bootstrap_admin_password:/run/secrets/bootstrap_admin_password:ro \
+		api python -m app.cli bootstrap-admin --password-file /run/secrets/bootstrap_admin_password $(ARGS)
+
+check-storage: ## Verify storage directories exist and are accessible (host-side, full list, no changes)
+	@root=$$(grep -E '^DP_STORAGE_ROOT=' .env 2>/dev/null | tail -1 | cut -d= -f2-); root=$${root:-/srv/document-platform}; \
+	cd backend && DP_STORAGE_ROOT=$$root ../$(PY) -m app.cli check-storage
+
+test-db: ## DB integration/migration/constraint/role tests on real PG17 (test profile, self-contained)
+	@test -f .env || cp .env.example .env
+	@bash deploy/scripts/secrets-init.sh
+	@bash deploy/scripts/prepare-storage.sh --root /tmp/dp-test-storage --no-user --uid $$(id -u) --gid $$(id -g)
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) up -d --build
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) bash deploy/scripts/db-roles.sh $(COMPOSE_TEST)
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) run --rm api python -m app.cli migrate
+	@rc=0; DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) exec -T api \
+		pytest /app/tests_db -q -p no:cacheprovider || rc=$$?; \
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) down -v --remove-orphans; exit $$rc
 
 frontend-build: ## Build frontend production bundle (frontend/dist)
 	cd frontend && npm run build

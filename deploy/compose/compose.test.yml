@@ -14,11 +14,28 @@ services:
 
   api:
     restart: "no"
+    # Test storage binds are owned by the invoking host user (tmp dir prepared
+    # without root); run api as that user in the test profile only.
+    user: "${DP_API_UID:-1000}:${DP_API_GID:-1000}"
     environment:
       DP_ENVIRONMENT: test
       DP_LOG_LEVEL: INFO
+      DP_DB_NAME: document_platform_test
+    secrets:
+      - app_rw_password
+      - app_migrator_password
+      - app_ro_password
+      - backup_password
     volumes:
       - /tmp/dp-test-storage/logs:/srv/document-platform/logs
+      - /tmp/dp-test-storage/staging/uploads:/srv/document-platform/staging/uploads:ro
+      - /tmp/dp-test-storage/objects:/srv/document-platform/objects:ro
+      - /tmp/dp-test-storage/quarantine:/srv/document-platform/quarantine:ro
+      - /tmp/dp-test-storage/trash:/srv/document-platform/trash:ro
+      - /tmp/dp-test-storage/metadata:/srv/document-platform/metadata:ro
+      - /tmp/dp-test-storage/work:/srv/document-platform/work:ro
+      - /tmp/dp-test-storage/backups:/srv/document-platform/backups:ro
+      - ../../tests/db:/app/tests_db:ro
     deploy:
       resources:
         limits:

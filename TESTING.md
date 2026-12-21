@@ -41,6 +41,17 @@
 
 Smoke/worker-тесты требуют Docker и предварительного `make build`; при отсутствии предпосылок пропускаются с явной причиной (не отмечаются как пройденные). Integration/contract/migration/golden/E2E/load-пайплайны — на своих этапах; в CI этапа 1 не имитируются.
 
+### 2.2 Фактические команды этапа 2 (реализовано 2026-12-21)
+
+| Команда | Что выполняет |
+|---------|---------------|
+| `make test` | unit backend (73 теста: + metadata/типы/defaults, DB-config/секреты, Argon2id, seed-значения, storage-check, CLI-валидация; health-тесты этапа 1 обновлены под реальные PG/FS-проверки) + frontend vitest |
+| `make test-db` | self-contained прогон на реальном PG17: test-стек → db-roles → migrate → `tests/db` внутри api-контейнера (32 теста: migrations/constraints/roles/seed/bootstrap/cycle) → down -v |
+| `make db-roles` / `make migrate` / `make db-current` / `make db-heads` | bootstrap ролей / миграции как app_migrator / ревизия / heads |
+| `make seed-settings` / `make bootstrap-admin ARGS=...` / `make check-storage` | идемпотентные defaults / первый admin / проверка каталогов |
+
+CI job `database` выполняет `make test-db` на ubuntu-runner (Docker доступен); lint покрывает `migrations/` и `tests/db`.
+
 ## 3. Unit-тесты (правила)
 
 - Каждый модуль: публичный интерфейс покрыт; внешние зависимости — моки/фейки (FS — tmp_path, БД — in-memory fake или test-PG для репозиториев).
@@ -78,6 +89,15 @@ Smoke/worker-тесты требуют Docker и предварительног�
 - `downgrade` для обратимых ревизий; необратимые — помечены и покрыты PITR-сценарием.
 - Проверка совместимости кода N-1 со схемой N (expand) — smoke-тест в CI обновления.
 - Линтер миграций: запрет разрушительных операций без явной метки `contract` + подтверждения.
+
+**Фактически этап 2 (2026-12-21, `tests/db/`, реальный PostgreSQL 17 compose test-profile, запуск `make test-db` и CI job `database`):**
+- `test_migrations.py`: upgrade на чистой БД; все 22 таблицы + 11 ENUM в pg_catalog; partial/unique индексы (включая `ux_files_ready_name` с `indnullsnotdistinct`); циклический и deferrable FK; единственный head (`0001`); повторный upgrade — no-op; сохранность детерминированного датасета при повторном upgrade.
+- `test_zz_migration_cycle.py`: downgrade base (таблицы и ENUM удалены) → upgrade head (схема восстановлена) → seed.
+- `test_constraints.py`: реальные SQL-нарушения — unique idempotency/sha256/token_hash, CHECK размеров/ref_count/priority/progress/username, FK RESTRICT, CASCADE только вспомогательных связей, partial unique имён готовых файлов (включая корень), ENUM, deferrable FK plugins; уникальность корневых папок (`NULLS NOT DISTINCT`: дубликат в корне отклонён; разные имена в корне, одинаковые под разными родителями и у разных владельцев разрешены).
+- `test_roles.py`: подключение под каждой ролью — app_rw (доменные операции, audit append-only, без DDL), app_migrator (DDL), app_ro (только чтение), backup (чтение + SELECT последовательностей, без nextval/записи/DDL), отсутствие superuser, default privileges на будущие таблицы.
+- `test_events_append_only.py` (review 2026-12-21): app_rw на events — INSERT/SELECT/UPDATE published_at разрешены; UPDATE type/payload и DELETE запрещены; остальные доменные права app_rw и audit append-only не нарушены; каталожные проверки привилегий в `test_migrations.py`.
+- `test_seed_bootstrap.py`: идемпотентность seed и сохранность админских изменений; bootstrap-admin (Argon2id D-007, верификация, идемпотентность для admin, конфликт username с ролью user → ошибка без изменения записи, валидация username, отсутствие источника пароля → ошибка).
+- Ограничение (честно): production-БД ещё нет — «копия данных» реализована как детерминированный seed-датасет + полный downgrade/upgrade-цикл; проверка N-1→N появится с первой реальной миграцией после развёртывания.
 
 ## 7. Contract-тесты API
 

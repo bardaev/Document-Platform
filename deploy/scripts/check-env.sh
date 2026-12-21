@@ -20,7 +20,7 @@ else
 fi
 
 # Required secret files (existence and non-emptiness only; values never printed).
-for name in pg_password redis_password app.env; do
+for name in pg_password redis_password app.env app_rw_password app_migrator_password app_ro_password backup_password; do
   path="$DEPLOY_DIR/secrets/$name"
   if [[ ! -f "$path" ]]; then
     fail "deploy/secrets/$name not found — run 'make secrets-init' (dev) or create it securely"

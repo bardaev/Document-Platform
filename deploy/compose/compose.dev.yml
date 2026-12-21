@@ -3,8 +3,13 @@
 services:
   api:
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    # Default 10001 matches /srv/document-platform ownership; override with
+    # DP_API_UID/DP_API_GID when developing against a user-owned tmp storage root.
+    user: "${DP_API_UID:-10001}:${DP_API_GID:-10001}"
     volumes:
       - ../../backend/app:/app/app:ro
+      - ../../backend/migrations:/app/migrations:ro
+      - ../../backend/alembic.ini:/app/alembic.ini:ro
     environment:
       DP_ENVIRONMENT: dev
       DP_LOG_LEVEL: DEBUG

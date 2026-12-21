@@ -28,6 +28,11 @@ generate_file() {
 
 generate_file pg_password 32
 generate_file redis_password 32
+# PostgreSQL role passwords (DATABASE.md §4; stage 2).
+generate_file app_rw_password 32
+generate_file app_migrator_password 32
+generate_file app_ro_password 32
+generate_file backup_password 32
 
 if [[ ! -e "$SECRETS_DIR/app.env" ]]; then
   (umask 077; cp "$SECRETS_DIR/app.env.example" "$SECRETS_DIR/app.env")

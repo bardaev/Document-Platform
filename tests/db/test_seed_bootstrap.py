@@ -54,6 +54,28 @@ def test_bootstrap_admin_creates_verifies_idempotent(
     assert rw.execute("SELECT count(*) FROM users WHERE username = 'firstadmin'").fetchone()[0] == 1
 
 
+def test_bootstrap_admin_conflict_with_existing_user_role(
+    rw: psycopg.Connection, tmp_path: Path
+) -> None:
+    secret = tmp_path / "admin_password"
+    secret.write_text("bootstrap-secret-pw")
+    rw.execute(
+        "INSERT INTO users (username, password_hash, role) "
+        "VALUES ('plainuser', '$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$originalhash', 'user')"
+    )
+    before = rw.execute(
+        "SELECT role, password_hash FROM users WHERE username = 'plainuser'"
+    ).fetchone()
+    assert cmd_bootstrap_admin("plainuser", str(secret)) == 1
+    after = rw.execute(
+        "SELECT role, password_hash FROM users WHERE username = 'plainuser'"
+    ).fetchone()
+    assert after == before
+    assert after is not None
+    assert after[0] == "user"
+    assert rw.execute("SELECT count(*) FROM users").fetchone()[0] == 1
+
+
 def test_bootstrap_admin_invalid_username(rw: psycopg.Connection, tmp_path: Path) -> None:
     secret = tmp_path / "pw"
     secret.write_text("whatever")

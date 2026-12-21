@@ -112,8 +112,15 @@ def cmd_bootstrap_admin(username: str | None, password_file: str | None) -> int:
                 select(User).where(User.username == username)
             ).scalar_one_or_none()
             if existing is not None:
-                print(f"admin '{username}' already exists (role={existing.role}) — not modified")
-                return 0
+                if existing.role == "admin":
+                    print(f"admin '{username}' already exists — not modified")
+                    return 0
+                print(
+                    f"ERROR: username '{username}' already exists with role '{existing.role}' "
+                    "(admin required) — conflict; existing user not modified",
+                    file=sys.stderr,
+                )
+                return 1
             try:
                 password = _resolve_bootstrap_password(settings, password_file)
             except SecretError as exc:

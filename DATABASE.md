@@ -113,11 +113,13 @@ CREATE TABLE folders (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     trashed_at timestamptz,
-    UNIQUE (owner_id, parent_id, name)
+    UNIQUE (owner_id, parent_id, name) NULLS NOT DISTINCT
 );
 ```
 
 Простая иерархия папок (D-020). Корень — `parent_id IS NULL`. Циклы запрещены проверкой в сервисе + триггером (этап 3).
+
+Уточнение review (2026-12-21): `NULLS NOT DISTINCT` (PG15+) обязателен — иначе корневые папки (`parent_id IS NULL`) не подпадают под уникальность и один пользователь может создать несколько корневых папок с одинаковым именем. Реализовано в модели, миграции и проверено на реальном PG17 (включая разные имена в корне, одинаковые имена под разными родителями и у разных владельцев).
 
 ### 3.5 objects
 
@@ -309,6 +311,8 @@ CREATE INDEX ix_events_created ON events(created_at);
 - Конверт и таксономия событий — API_SPECIFICATION.md §7, TASK_QUEUE.md §9.
 - Retention: 365 дней по умолчанию; старше — архивируется в бэкап и удаляется maintenance-задачей (долговременная история сохраняется в архивах).
 - Таблица append-only: приложение не делает UPDATE кроме `published_at`; DELETE только retention-задачей.
+
+**Фактические права app_rw на events (review 2026-12-21, миграция 0001):** SELECT, INSERT на таблицу; UPDATE — только на колонку `published_at` (column-level grant; табличный UPDATE отозван, иначе он переопределяет колонковый); DELETE отозван. Retention-удаление — отдельный механизм своего этапа. Проверено интеграционными тестами (INSERT/SELECT/UPDATE published_at разрешены; UPDATE type/payload и DELETE запрещены) и каталожными проверками `has_table_privilege`/`has_column_privilege`.
 
 ### 3.12 notifications
 

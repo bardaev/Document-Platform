@@ -13,6 +13,14 @@
 - Этап 3: Storage Manager — после независимой приёмки этапа 2.
 - Этапы 4–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.2.1] - 2026-12-21
+
+### Fixed — ЭТАП 2: замечания независимой проверки (PR #2, ветка stage/2-database)
+- **Events append-only (DATABASE §3.11):** миграция 0001 — app_rw на events: SELECT/INSERT + column-level `UPDATE (published_at)`; табличные UPDATE/DELETE отозваны (табличный UPDATE переопределял бы колонковый). DELETE зарезервирован за retention-механизмом своего этапа. Интеграционные тесты (6): INSERT/SELECT/UPDATE published_at разрешены; UPDATE type/payload и DELETE запрещены; остальные права app_rw и права app_migrator/app_ro/backup не нарушены; каталожные проверки has_table_privilege/has_column_privilege.
+- **Уникальность корневых папок (DATABASE §3.4):** `uq_folders_owner_parent_name` — `NULLS NOT DISTINCT` (PG17) в модели, миграции и реальной схеме; дубликаты корневых папок одного владельца отклоняются. Тесты (4 + каталог): дубликат в корне отклонён; разные имена в корне разрешены; одинаковые имена под разными родителями и у разных владельцев разрешены; downgrade проверен cycle-тестом.
+- **Bootstrap-admin конфликт username:** существующий admin → идемпотентный успех без изменений; существующий пользователь с ролью user → ненулевой код и сообщение о конфликте; существующая запись (роль/хеш) не изменяется. Тесты: повтор admin без изменения hash; конфликт с user-ролью → ошибка, запись без изменений; создание нового admin с Argon2id-верификацией сохранено.
+- Документация: DATABASE §3.4/§3.11 (фактические механизмы), TESTING §6, IMPLEMENTATION_PLAN (статус этапа 2), комментарий db-roles.sh о per-migration исключениях append-only.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added — ЭТАП 2: База данных (ветка stage/2-database, подготовлен к независимой проверке)

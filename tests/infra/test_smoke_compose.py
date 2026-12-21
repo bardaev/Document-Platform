@@ -66,10 +66,18 @@ def stack(require_docker: None, dev_secrets: None) -> Iterator[list[str]]:
         check=False,
     )
     assert prepare.returncode == 0, prepare.stderr
+    os.environ["DP_API_UID"] = str(os.getuid())
+    os.environ["DP_API_GID"] = str(os.getgid())
     args = compose_args("test")
     up = run([*args, "up", "-d", "--build"], timeout=600)
     assert up.returncode == 0, up.stderr
     try:
+        roles = run(["bash", str(SCRIPTS_DIR / "db-roles.sh"), *args], timeout=120)
+        assert roles.returncode == 0, roles.stderr
+        migrate = run(
+            [*args, "run", "--rm", "api", "python", "-m", "app.cli", "migrate"], timeout=180
+        )
+        assert migrate.returncode == 0, migrate.stderr
         deadline = time.monotonic() + 240
         while time.monotonic() < deadline:
             ps = run([*args, "ps", "--format", "json"])
@@ -131,7 +139,9 @@ def test_readyz_internal_ok(stack: list[str]) -> None:
             "api",
             "python",
             "-c",
-            "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=5); print(r.status, r.read().decode())",
+            "import urllib.request; "
+            "r=urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=5); "
+            "print(r.status, r.read().decode())",
         ]
     )
     assert result.returncode == 0, result.stderr

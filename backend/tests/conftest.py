@@ -8,11 +8,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
+from app.core.storage_check import REQUIRED_DIRS
 from app.main import create_app
 
 
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
+    for rel in REQUIRED_DIRS:
+        (tmp_path / rel).mkdir(parents=True, exist_ok=True)
     return Settings(environment="test", log_level="DEBUG", storage_root=tmp_path)
 
 

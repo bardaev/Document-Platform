@@ -27,7 +27,14 @@ def compose_args(profile: str) -> list[str]:
     env_file = REPO_ROOT / ".env"
     if not env_file.exists():
         env_file = REPO_ROOT / ".env.example"
-    args = ["docker", "compose", "--env-file", str(env_file), "-f", str(COMPOSE_DIR / "compose.yml")]
+    args = [
+        "docker",
+        "compose",
+        "--env-file",
+        str(env_file),
+        "-f",
+        str(COMPOSE_DIR / "compose.yml"),
+    ]
     if profile == "dev":
         args += ["-f", str(COMPOSE_DIR / "compose.dev.yml")]
     elif profile == "test":

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 
 import pytest
 
@@ -18,7 +17,9 @@ EXPECTED_MANIFEST = REPO_ROOT / "backend" / "workers" / "tools-manifest.expected
 def worker_image(require_docker: None) -> str:
     inspect = run(["docker", "image", "inspect", WORKER_IMAGE])
     if inspect.returncode != 0:
-        pytest.skip(f"{WORKER_IMAGE} not built — run 'make build-worker' (worker tests not executed)")
+        pytest.skip(
+            f"{WORKER_IMAGE} not built — run 'make build-worker' (worker tests not executed)"
+        )
     return WORKER_IMAGE
 
 
@@ -89,6 +90,15 @@ def test_worker_runs_hardened_without_network(worker_image: str) -> None:
 
 def test_no_docker_socket_in_image(worker_image: str) -> None:
     result = run(
-        ["docker", "run", "--rm", "--entrypoint", "sh", worker_image, "-c", "test ! -e /var/run/docker.sock"]
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--entrypoint",
+            "sh",
+            worker_image,
+            "-c",
+            "test ! -e /var/run/docker.sock",
+        ]
     )
     assert result.returncode == 0

@@ -6,23 +6,25 @@ Caddy — единственная публичная точка входа. П�
 в комплекте документов корневого каталога ([PROJECT.md](PROJECT.md),
 [ARCHITECTURE.md](ARCHITECTURE.md), [DECISIONS.md](DECISIONS.md)).
 
-**Текущий статус: этап 1 «Репозиторий и инфраструктура» реализован**
-(каркас backend/frontend, Worker-образ с инструментами, compose dev/test,
-Caddy, секреты, скрипт каталогов, Makefile, CI, infra-тесты).
-Бизнес-функции (БД, загрузки, задачи, конвертации, UI-страницы) — последующие
-этапы по [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md); в каркасе они
-намеренно отсутствуют.
+**Текущий статус: этап 1 принят (PR #1, CI зелёный); этап 2 «База данных»
+реализован и подготовлен к независимой проверке** (полная ORM-схема PostgreSQL,
+Alembic, роли/права, settings defaults, bootstrap-admin CLI, реальные
+PG/FS-проверки readiness). Бизнес-функции (загрузки, задачи, конвертации,
+UI-страницы) — последующие этапы по
+[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md); они намеренно отсутствуют.
 
 ## Структура
 
 ```
-backend/            FastAPI-каркас (app/core, app/gateway), тесты, Dockerfile API
+backend/            FastAPI (app/core, app/gateway, модели модулей), CLI, тесты, Dockerfile API
+backend/migrations/ Alembic (единственный механизм изменения схемы)
 backend/workers/    Worker-образ: Dockerfile, самопроверка инструментов, манифест версий
 frontend/           Vite + React + TypeScript (strict) + MUI v7 / MD3-токены
-deploy/             compose (dev/test), Caddyfile, скрипты, секреты (gitignored)
+deploy/             compose (dev/test), Caddyfile, скрипты (в т.ч. db-roles), секреты (gitignored)
 tests/infra/        инфраструктурные тесты этапа 1 (реальные Docker/compose/скрипты)
-.github/workflows/  CI этапа 1
-*.md                проектная документация (этап 0)
+tests/db/           DB-тесты этапа 2 (реальный PG17: миграции/constraints/роли/seed/admin)
+.github/workflows/  CI (этапы 1–2)
+*.md                проектная документация
 ```
 
 ## Требования
@@ -46,7 +48,16 @@ make storage-init
 #   затем запускать make up с DP_STORAGE_ROOT=/tmp/dp-dev-storage
 
 make build          # frontend/dist + образ api + образ worker
-make up             # dev-стек: caddy/api/postgres/redis (только 80/443 наружу)
+make up             # dev-стек: caddy/api/postgres/redis (только 80/443 наружу; БЕЗ миграций)
+
+# База данных (этап 2) — явные шаги после первого up:
+make db-roles       # bootstrap ролей app_rw/app_migrator/app_ro/backup (от админа БД)
+make migrate        # alembic upgrade head как app_migrator
+make seed-settings  # идемпотентные defaults (не сбрасывает изменения админа)
+# Пароль admin: openssl rand -base64 24 > deploy/secrets/bootstrap_admin_password
+#              chmod 600 deploy/secrets/bootstrap_admin_password
+make bootstrap-admin ARGS="--username admin"   # идемпотентно, Argon2id, верификация
+make check-storage  # наличие/доступность каталогов хранения (host-side)
 ```
 
 Проверка:
@@ -70,13 +81,18 @@ make typecheck      # mypy strict + tsc strict
 make test           # unit: backend (pytest) + frontend (vitest)
 make test-infra     # infra: compose config/smoke, изоляция портов, worker-образ,
                     # скрипт каталогов, секреты/gitleaks (требует Docker и make build)
+make test-db        # DB: self-contained прогон на реальном PG17 (test-профиль):
+                    # миграции, constraints, права ролей, seed, bootstrap-admin
+make db-current     # текущая ревизия миграций
+make db-heads       # heads (должен быть ровно один)
 make secrets-check  # gitleaks-скан репозитория (пиннингованный образ)
 ```
 
 CI (GitHub Actions, `.github/workflows/ci.yml`): ruff lint/format, mypy, eslint,
 tsc, unit-тесты, production-сборка frontend, валидация compose, тесты скрипта
-каталогов/топологии/секретов, gitleaks. Integration/contract/migration/golden/
-E2E/load-пайплайны появятся на своих этапах (не имитируются).
+каталогов/топологии/секретов, gitleaks, **DB-интеграция на реальном PostgreSQL 17**
+(job `database` = `make test-db`). Contract/golden/E2E/load-пайплайны появятся
+на своих этапах (не имитируются).
 
 ## Секреты и безопасность
 

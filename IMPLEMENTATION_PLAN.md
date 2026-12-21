@@ -34,7 +34,7 @@ graph LR
 
 ## Этап 1 — Репозиторий и инфраструктура
 
-**Статус: COMPLETE (2026-12-14, ветка `stage/1-repo-infra`).** Критерии приёмки выполнены и проверены локально: сервисы стартуют в правильном порядке (health-условия, все healthy), readiness работает (честные pending_checks), секреты не в git (gitleaks «no leaks» + .gitignore-тесты), образы запиннены (digest + lock-файлы + манифест инструментов). Обязательные тесты: smoke compose ✓, изоляция портов ✓ (снаружи только 80/443), линтеры/typecheck ✓. Отчёт — CHANGELOG [0.1.0]. Оговорка: workflow CI подготовлен и все его проверки выполнены локально; прогон на GitHub Actions — после публикации ветки (ожидает подтверждения). Системный `storage-init` на хосте требует явного sudo (скрипт проверен в безопасном tmp-каталоге).
+**Статус: COMPLETE, принят (2026-12-14, ветка `stage/1-repo-infra`, PR #1 смержен в main).** Критерии приёмки выполнены: сервисы стартуют в правильном порядке (health-условия, все healthy), readiness работает, секреты не в git (gitleaks «no leaks» + .gitignore-тесты), образы запиннены (digest + lock-файлы + манифест инструментов). Обязательные тесты: smoke compose ✓, изоляция портов ✓ (снаружи только 80/443), линтеры/typecheck ✓. GitHub Actions CI: success (прогоны на ветке и на main после merge, run 49320476481). Отчёт — CHANGELOG [0.1.0]. Системный `storage-init` на хосте требует явного sudo (скрипт проверен в безопасном tmp-каталоге).
 
 - **Цель:** каркас monorepo, образы, compose-окружения, CI-скелет.
 - **Задачи:** структура репозитория (ARCHITECTURE.md §8); backend-каркас FastAPI (health/readyz, config, logging, telemetry-заготовка); worker-образ с пиннингованными инструментами конвертации; frontend-каркас Vite; compose dev/test-profile (internal-сеть, только caddy публикуется); Caddyfile-каркас; secrets-механизм + .env.example; скрипт подготовки каталогов /srv/document-platform; Makefile; CI (lint ruff/eslint, typecheck mypy/tsc, unit-заготовки); .gitignore/AGENTS-соблюдение.
@@ -46,6 +46,8 @@ graph LR
 - **Условия блокировки:** публикуется порт PG/Redis/worker; CI красный; секреты в репозитории.
 
 ## Этап 2 — База данных
+
+**Статус: реализован, подготовлен к независимой проверке (2026-12-21, ветка `stage/2-database`).** Не COMPLETE до независимой приёмки. Реализовано: полная ORM-схема (22 таблицы, 11 ENUM) по DATABASE.md включая D-042-таблицы и почасовые агрегаты; Alembic (линейная история, один head `0001_initial_schema`; upgrade на чистой БД, downgrade, повторный upgrade, сохранность данных при повторном upgrade — на реальном PG17); роли app_rw/app_migrator/app_ro/backup (bootstrap отдельным скриптом от админа БД; app_rw без UPDATE/DELETE на audit_log, без DDL; ни одна роль не superuser); Settings/подключение (psycopg3 async+sync, секреты из файлов); идемпотентный seed defaults из действующих документов; bootstrap-admin CLI (Argon2id D-007, идемпотентный, верификация после создания); проверка каталогов хранения; реальные PG/FS-проверки в readyz. Тесты: unit + migration/constraint/role/integration на реальном PostgreSQL 17 через compose test-profile. Отчёт — CHANGELOG [0.2.0].
 
 - **Цель:** полная схема PostgreSQL по DATABASE.md.
 - **Задачи:** SQLAlchemy 2 модели всех таблиц/enums; Alembic initial + политика миграций; роли БД (app_rw/app_migrator/app_ro/backup) и права (audit append-only); settings defaults (adaptive-модель/protective caps, retention, security, QA-пороги); bootstrap-admin CLI (Argon2id); seed-проверки каталогов; retention-заготовка.

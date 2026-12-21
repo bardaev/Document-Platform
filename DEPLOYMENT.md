@@ -226,7 +226,11 @@ TLS-режимы (SECURITY.md §3, D-031): **public — целевой** (дом
 
 | Секрет | Назначение | Генерация |
 |--------|------------|-----------|
-| POSTGRES_PASSWORD | PG app/backup роли | `openssl rand -base64 32` |
+| POSTGRES_PASSWORD (`pg_password`) | суперпользователь postgres (только bootstrap/обслуживание) | `openssl rand -base64 32` |
+| `app_rw_password` | runtime-роль приложения (без DDL, audit append-only) — этап 2 | `openssl rand -base64 32` |
+| `app_migrator_password` | роль Alembic/DDL — этап 2 | `openssl rand -base64 32` |
+| `app_ro_password` | чтение для мониторинга/диагностики — этап 2 | `openssl rand -base64 32` |
+| `backup_password` | pg_dump + чтение WAL — этап 2 | `openssl rand -base64 32` |
 | REDIS_PASSWORD | Redis requirepass | аналогично: `openssl rand -base64 32` |
 | JWT_SECRET | HS256 подпись (≥256 бит) | `openssl rand -base64 48` |
 | INTERNAL_HOOK_TOKEN | tusd hooks → API | `openssl rand -base64 32` |
@@ -238,6 +242,11 @@ TLS-режимы (SECURITY.md §3, D-031): **public — целевой** (дом
 Хранение: `deploy/secrets/*.env` и файлы секретов, chmod 600, владелец root/10001, **gitignore**; в репозитории только `.env.example` с placeholders. Ротация: JWT — kid grace 15 мин; PG/Redis — окно обслуживания с перезапуском; restic key — по процедуре с перешифровкой; процедура фиксируется в аудит. Секреты в бэкапы не включаются; ключ restic — офлайн-копия в менеджере паролей (BACKUP_RESTORE.md §8).
 
 ## 6. Порядок запуска и healthchecks
+
+**Фактический порядок этапа 2 (явные команды, ничего не мигрирует автоматически):**
+`make up` (postgres/redis/api/caddy; container-healthcheck api = liveness `/healthz`) → `make db-roles` (bootstrap ролей от администратора БД, идемпотентно) → `make migrate` (Alembic как app_migrator) → `make seed-settings` → `make bootstrap-admin` (первый запуск). Операционная готовность — `/readyz` (реальные PG+FS-проверки; redis/clamd честно `pending` до своих этапов); проверяется `make check-storage` и smoke-тестами. Container-healthcheck api намеренно liveness, а не readyz: схема появляется отдельным шагом оператора, и readiness не может быть контейнерным гейтом до миграций.
+
+Целевой порядок (полная система):
 
 1. `postgres`, `redis` → healthy (pg_isready / redis-cli ping).
 2. Миграции: `alembic upgrade head` (CLI, до старта api; в production не auto-migrate на старте).
@@ -342,4 +351,56 @@ make test-infra                   # реальные infra-тесты (Docker)
 - postgres/redis используют официальные entrypoint с su-exec: `no-new-privileges`/`cap_drop ALL` к ним не применяются (сломали бы drop привилегий); ужесточение — этап 22 (custom images).
 - Системная подготовка `/srv/document-platform` требует явного `sudo make storage-init`; в среде без sudo скрипт проверен в безопасном временном каталоге (включая повторный запуск и dry-run).
 - ClamAV/tusd/workers/scheduler/onlyoffice/otel-collector не входят в стек этапа 1 (границы этапов); фиктивные сервисы не создаются.
-- CI подготовлен (`.github/workflows/ci.yml`); все его проверки выполнены локально и зелёные; прогон на GitHub — после публикации ветки.
+- CI (`.github/workflows/ci.yml`) прогнан на GitHub Actions: success на ветке и на main после merge PR #1 (run 49320476481).
+
+## 12. Фактическая инфраструктура этапа 2 (2026-12-21)
+
+### Создано/изменено
+
+| Компонент | Файлы |
+|-----------|-------|
+| ORM-схема (22 таблицы, 11 ENUM, единый metadata) | `backend/app/{auth,storage,files,jobs,events,audit,plugins,resources,backup}/models.py`, `backend/app/core/settings_model.py`, `backend/app/models.py`, `backend/app/core/db.py`, `backend/app/core/db_types.py` (pg_lsn) |
+| Alembic (один head `0001_initial_schema`) | `backend/alembic.ini`, `backend/migrations/env.py`, `backend/migrations/versions/0001_initial_schema.py` |
+| Роли БД (bootstrap от администратора, отдельно от миграций) | `deploy/scripts/db-roles.sh`; гранты — в миграции; default privileges — в bootstrap |
+| Подключение/конфигурация | `backend/app/core/config.py` (DP_DB_*), `backend/app/core/secrets.py`, async/sync engines в `core/db.py`; lifecycle пулов в `app/main.py` |
+| CLI | `backend/app/cli.py`: `migrate`, `current`, `heads`, `seed-settings`, `bootstrap-admin`, `check-storage` |
+| Seed defaults (идемпотентный) | `backend/app/core/settings_defaults.py` (значения из RESOURCE/QUALITY/DATABASE/STORAGE/SECURITY) |
+| Argon2id (D-007) | `backend/app/core/passwords.py` (m=65536, t=3, p=4) |
+| Проверка каталогов | `backend/app/core/storage_check.py` (наличие/доступность; без изменений ФС) |
+| readyz | реальные PostgreSQL (SELECT 1) + filesystem-проверки; redis/clamd — честно pending |
+| Compose | api: DP_DB_* + секреты app_rw/app_migrator; postgres: секреты 4 ролей; test-profile: отдельная БД `document_platform_test`, mount `tests/db`, все 4 роли для role-тестов; PostgreSQL по-прежнему без опубликованного порта, internal-сеть |
+| Секреты | `secrets-init.sh`/`check-env.sh` расширены 4 файлами `*_password`; `.env.example` — DB-параметры |
+| Makefile/CI | `db-roles`, `migrate`, `db-current`, `db-heads`, `seed-settings`, `bootstrap-admin`, `check-storage`, `test-db`; CI job `database` (реальный PG17) |
+
+### Команды
+
+```bash
+make up              # стек (без миграций!)
+make db-roles        # bootstrap ролей от администратора БД (идемпотентно)
+make migrate         # alembic upgrade head как app_migrator
+make db-current      # текущая ревизия
+make db-heads        # heads (должен быть один)
+make seed-settings   # идемпотентные defaults
+# Пароль admin — в файле deploy/secrets/bootstrap_admin_password (chmod 600, gitignored):
+#   openssl rand -base64 24 > deploy/secrets/bootstrap_admin_password
+#   chmod 600 deploy/secrets/bootstrap_admin_password
+make bootstrap-admin ARGS="--username admin"   # файл монтируется в контейнер как secret
+make check-storage   # наличие/доступность каталогов (host-side, полный список)
+make test-db         # self-contained: test-стек + роли + миграции + DB-тесты + down
+```
+
+Примечания: api монтирует каталоги по матрице доступа STORAGE.md §1 (staging/objects/quarantine/trash/metadata — ro, logs — rw; work/backups в api не монтируются); readiness `filesystem` проверяет api-подмножество, `check-storage` — полный список на хосте. При dev против tmp-корня хранения задайте `DP_STORAGE_ROOT` в `.env` и `DP_API_UID/DP_API_GID` (uid владельца каталогов); системный путь `/srv/document-platform` использует штатный uid 10001.
+
+### Проверено (локально, реальный PostgreSQL 17)
+
+- upgrade на чистой БД; все 22 таблицы + 11 ENUM + partial/unique индексы (включая `NULLS NOT DISTINCT`), циклический FK files→jobs и deferrable FK plugins→plugin_versions созданы через ALTER; один head; downgrade base обратим; повторный upgrade — no-op; данные сохраняются при повторном upgrade на заполненной БД.
+- Роли подключением под каждой: app_rw — доменные операции + INSERT audit, но без UPDATE/DELETE audit и без DDL; app_migrator — DDL; app_ro — только чтение; backup — чтение + SELECT последовательностей, без nextval/записи/DDL; ни одна роль не superuser; default privileges на будущие таблицы работают.
+- Constraint-тесты реальным SQL: idempotency/sha256/token_hash unique, CHECK, FK RESTRICT/CASCADE, partial unique имён готовых файлов (включая корень), ENUM, deferrable FK.
+- seed идемпотентен и не сбрасывает изменённые админом значения; bootstrap-admin идемпотентен, Argon2id-параметры D-007, верификация после создания; секреты не в логах/repr.
+
+### Ограничения (честно)
+
+- «Копия production-данных»: production-БД ещё не существует; проверка выполнена на детерминированном seed-датасете (повторный upgrade сохраняет данные) + полный downgrade/upgrade-цикл. Проверка N-1→N появится с первой реальной миграцией после развёртывания.
+- Проверка «upgrade на копии предыдущего состояния» ограничена тем, что ревизия пока одна (`0001`); линейность/один head проверяются alembic-тестом.
+- Роль `backup`: права на чтение WAL-архива — файловая система (этап 20), не БД.
+- Dev-профиль против tmp-корня хранения требует `DP_API_UID/DP_API_GID` (см. `.env.example`); системный путь `/srv/document-platform` — штатный uid 10001.

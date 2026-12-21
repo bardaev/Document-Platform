@@ -1,10 +1,10 @@
 # DATABASE.md — Схема данных PostgreSQL
 
-Версия: 1.0 (ЭТАП 0). PostgreSQL 17, SQLAlchemy 2 + Alembic, драйвер psycopg3 (D-003).
+Версия: 1.1 (ЭТАП 0; уточнения этапа 2, 2026-12-21). PostgreSQL 17, SQLAlchemy 2 + Alembic, драйвер psycopg3 (D-003).
 
 **Источник истины.** PostgreSQL хранит всё долговременное состояние: файлы/объекты (метаданные), задачи, события (Outbox + история), уведомления, аудит, плагины, настройки, ресурсы, бэкапы. Redis источником истины не является. Файлы в БД не хранятся — только метаданные и ссылки на объекты ФС (STORAGE.md).
 
-DDL ниже — **иллюстративная спецификация** для этапа 2; реальные миграции создаются Alembic на этапе 2, не сейчас.
+DDL ниже — спецификация схемы. **Этап 2 реализован (2026-12-21):** ORM-модели — `backend/app/*/models.py` (единый metadata — `app/models.py`); миграция — `backend/migrations/versions/0001_initial_schema.py` (один head); фактический механизм ролей — §4, seed — §8. Отклонения от иллюстративного DDL зафиксированы inline (§3.1, §3.6).
 
 ---
 
@@ -57,7 +57,7 @@ CREATE TABLE users (
 );
 ```
 
-- Регистрация закрыта; пользователей создаёт admin (D-021). Bootstrap первого admin — CLI на этапе 5.
+- Регистрация закрыта; пользователей создаёт admin (D-021). Bootstrap первого admin — CLI `python -m app.cli bootstrap-admin` создаётся на **этапе 2** (Argon2id, идемпотентно); интеграция с полноценной системой авторизации (login/JWT/refresh) — на этапе 5. Уточнение согласовано заданием этапа 2 (2026-12-21).
 - `password_hash` — строка argon2-cffi (параметры внутри encoded hash; версионирование параметров поддерживается rehash при login).
 
 ### 3.2 refresh_tokens
@@ -166,8 +166,11 @@ CREATE INDEX ix_files_owner_status ON files(owner_id, status, created_at DESC);
 CREATE INDEX ix_files_folder ON files(folder_id) WHERE status = 'ready';
 CREATE INDEX ix_files_sha ON files(sha256);
 CREATE INDEX ix_files_trashed ON files(trashed_at) WHERE status = 'trashed';
-CREATE UNIQUE INDEX ux_files_ready_name ON files(owner_id, folder_id, name) WHERE status = 'ready';
+CREATE UNIQUE INDEX ux_files_ready_name ON files(owner_id, folder_id, name)
+    WHERE status = 'ready' NULLS NOT DISTINCT;
 ```
+
+Уточнение этапа 2 (2026-12-21): индекс создан с `NULLS NOT DISTINCT` (PG15+), чтобы уникальность имени готового файла действовала и в корне (`folder_id IS NULL`) — иначе NULL-значения считаются различными и дубликаты в корне возможны. Это усиление, не упрощение схемы; проверено constraint-тестом.
 
 - `object_id` NULL пока файл в staging/quarantine без promote.
 - Жизненный цикл: staged → quarantined → ready → trashed → deleted (FILE_SECURITY.md, STORAGE.md).
@@ -457,6 +460,12 @@ CREATE INDEX ix_backups_kind ON backups(kind, started_at DESC);
 
 Пароли ролей — секреты развёртывания (DEPLOYMENT.md §5). Подключение API — пул psycopg (async), Worker — sync-пул; размеры пулов учитываются в резерве RAM PostgreSQL.
 
+**Фактический механизм этапа 2 (2026-12-21):**
+- Bootstrap ролей — `deploy/scripts/db-roles.sh` от имени администратора БД (postgres) через `compose exec`; идемпотентен; пароли читаются из файлов `/run/secrets/*_password` внутри контейнера (не в argv/SQL-файлах); все роли `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE`; `app_migrator` получает `USAGE, CREATE ON SCHEMA public`, runtime-роли — только `USAGE` (без DDL).
+- Гранты на существующие объекты применяются **внутри миграции** (владелец — app_migrator): `app_rw` — SELECT/INSERT/UPDATE/DELETE на доменных таблицах + USAGE/SELECT на последовательностях, **без UPDATE/DELETE на audit_log**; `app_ro`/`backup` — SELECT (+SELECT на последовательностях для pg_dump).
+- `ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator` задаёт права на будущие таблицы; исключение audit_log для будущих аудит-подобных таблиц должно повторяться в их миграциях явно.
+- Alembic выполняется только как `app_migrator` (`make migrate`), никогда как postgres; проверка реальных прав каждой роли — `tests/db/test_roles.py` (подключением под каждой ролью).
+
 ## 5. Индексы и производительность (сводка)
 
 - Горячие запросы: список файлов владельца (keyset по created_at), список задач по статусу/семейству, outbox pending, lease sweep, notifications unread, events after_seq. Все покрыты индексами выше.
@@ -498,11 +507,12 @@ CREATE INDEX ix_backups_kind ON backups(kind, started_at DESC);
 
 ## 8. Seed / bootstrap
 
-1. Миграции `upgrade head`.
-2. CLI `bootstrap-admin`: создаёт первого admin (имя/пароль из env или интерактивно; пароль — Argon2id), идемпотентно.
-3. Defaults settings: Adaptive Resource Management (resources.mode=adaptive, protective per-job caps, ceilings=null/auto, reserves/thresholds — RESOURCE_MANAGEMENT.md §13), retention, security-политики (clamav.mode=required, verapdf.enabled=true), offsite-репозиторий, quality-пороги.
-4. Регистрация встроенных плагинов из `plugins/` (версии запиннены; активация — явная, этап 10+).
-5. Проверка каталогов хранилища и прав (этап 1/3).
+1. Bootstrap ролей: `make db-roles` (от администратора БД, §4).
+2. Миграции `upgrade head`: `make migrate` (как app_migrator; отдельная команда, не при старте API).
+3. CLI `bootstrap-admin`: создаёт первого admin (имя/пароль из secret-файла, env или интерактивно; пароль — Argon2id m=65536/t=3/p=4), идемпотентно, с верификацией после создания. Рекомендуемый источник пароля — `deploy/secrets/bootstrap_admin_password` (chmod 600, gitignored; `make bootstrap-admin` монтирует его в контейнер как secret). CLI создан на этапе 2; интеграция с auth — этап 5 (§3.1).
+4. Defaults settings: `make seed-settings` — идемпотентно (`ON CONFLICT DO NOTHING`, изменённые админом значения не сбрасываются). Фактический состав ключей (этап 2, значения из действующих документов): `resources.mode=adaptive`; `resources.ceiling.*=null` (auto); `resources.reserve.memory.{pct=10,floor_bytes=1GiB}`; `resources.admission.{disk_min_free_gb=20,disk_min_free_pct=10,queue_depth_cap=500}`; `resources.pressure.{io,cpu,memory}.{some,full}` (RESOURCE §13); `resources.per_job.<family>.{ram_max_bytes,cpu_cores,timeout_soft,timeout_hard,max_input_bytes,nproc=64,fsize_max_bytes=10GiB}` (RESOURCE §3/§4); `resources.per_worker.<family>.{memory_max_bytes=null,cpu_quota=null,pids=512,concurrency_cap=null}`; `resources.{dynamic_concurrency=true,monitor_interval_s=5,recovery_hysteresis_s=300,manual_pause=false,fallback.min_budget_bytes=512MiB,isolation.mode=auto}`; `security.clamav.mode=required`; `security.verapdf.enabled=true`; `quota.user_bytes=null` (STORAGE.md); `qa.*` (QUALITY_ASSURANCE §7: dpi=150, max_pages=5, thresholds, ocr.confidence, fonts.archival_require_embedded, pdfa.verapdf_enabled, timeout_fraction=0.2, diff_retention_days=30); `retention.*` (§7 настоящей таблицы); `backup.offsite.{required=true,repository=null}` (D-041; адрес репозитория — параметр развёртывания этапа 22). Retention-задачи не выполняются на этапе 2 — только хранение настроек.
+5. Регистрация встроенных плагинов из `plugins/` (версии запиннены; активация — явная, этап 10+).
+6. Проверка каталогов хранилища и прав: `make check-storage` / readiness `filesystem`-проверка (этап 2 — наличие/доступность; полноценный Storage Manager — этап 3).
 
 ## 9. Целостность и защита от потери данных
 

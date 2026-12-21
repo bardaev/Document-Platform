@@ -64,8 +64,9 @@ REVOKE CREATE ON SCHEMA public FROM app_rw, app_ro, backup;
 
 -- Default privileges for FUTURE objects created by app_migrator.
 -- Table-level grants for existing objects are applied by the migration itself.
--- NOTE: the audit_log append-only exception (no UPDATE/DELETE for app_rw) is
--- enforced per-migration; any future audit-like table must revoke explicitly.
+-- NOTE: append-only exceptions are enforced per-migration and must be repeated
+-- for any future audit-like table: audit_log (no UPDATE/DELETE for app_rw) and
+-- events (no DELETE; UPDATE only on the published_at column, DATABASE.md §3.11).
 ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_rw;
 ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public

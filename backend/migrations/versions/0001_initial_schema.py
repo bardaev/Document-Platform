@@ -885,6 +885,12 @@ def upgrade() -> None:
     op.execute("GRANT USAGE ON SCHEMA public TO app_rw, app_ro, backup")
     op.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_rw")
     op.execute("REVOKE UPDATE, DELETE ON audit_log FROM app_rw")
+    # events is append-only for app_rw except the outbox marker (DATABASE.md §3.11):
+    # SELECT/INSERT + column-level UPDATE(published_at) only; DELETE is reserved for
+    # the retention mechanism (later stage). Table-level UPDATE must be revoked
+    # first: it would otherwise override the column-level grant.
+    op.execute("REVOKE UPDATE, DELETE ON events FROM app_rw")
+    op.execute("GRANT UPDATE (published_at) ON events TO app_rw")
     op.execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_rw")
     op.execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO app_ro")
     op.execute("GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO app_ro")

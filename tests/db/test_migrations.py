@@ -90,6 +90,41 @@ def test_partial_and_unique_indexes_in_db(migrator: psycopg.Connection) -> None:
     assert nulls is not None and nulls[0] is True
 
 
+def test_events_column_privileges_in_db(migrator: psycopg.Connection) -> None:
+    checks = {
+        "INSERT": migrator.execute(
+            "SELECT has_table_privilege('app_rw', 'events', 'INSERT')"
+        ).fetchone()[0],
+        "SELECT": migrator.execute(
+            "SELECT has_table_privilege('app_rw', 'events', 'SELECT')"
+        ).fetchone()[0],
+        "UPDATE_table": migrator.execute(
+            "SELECT has_table_privilege('app_rw', 'events', 'UPDATE')"
+        ).fetchone()[0],
+        "DELETE": migrator.execute(
+            "SELECT has_table_privilege('app_rw', 'events', 'DELETE')"
+        ).fetchone()[0],
+        "UPDATE_published_at": migrator.execute(
+            "SELECT has_column_privilege('app_rw', 'events', 'published_at', 'UPDATE')"
+        ).fetchone()[0],
+        "UPDATE_type": migrator.execute(
+            "SELECT has_column_privilege('app_rw', 'events', 'type', 'UPDATE')"
+        ).fetchone()[0],
+        "UPDATE_payload": migrator.execute(
+            "SELECT has_column_privilege('app_rw', 'events', 'payload', 'UPDATE')"
+        ).fetchone()[0],
+    }
+    assert checks == {
+        "INSERT": True,
+        "SELECT": True,
+        "UPDATE_table": False,
+        "DELETE": False,
+        "UPDATE_published_at": True,
+        "UPDATE_type": False,
+        "UPDATE_payload": False,
+    }
+
+
 def test_cyclic_and_deferrable_fks_in_db(migrator: psycopg.Connection) -> None:
     rows = migrator.execute(
         "SELECT conname, condeferrable, condeferred FROM pg_constraint "

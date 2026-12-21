@@ -172,6 +172,19 @@ def test_unique_constraints() -> None:
     assert metadata.tables["refresh_tokens"].c.token_hash.unique is True
 
 
+def test_folders_unique_nulls_not_distinct() -> None:
+    from sqlalchemy import UniqueConstraint
+
+    folders = metadata.tables["folders"]
+    constraint = next(
+        c
+        for c in folders.constraints
+        if isinstance(c, UniqueConstraint) and c.name == "uq_folders_owner_parent_name"
+    )
+    assert tuple(c.name for c in constraint.columns) == ("owner_id", "parent_id", "name")
+    assert constraint.dialect_options["postgresql"]["nulls_not_distinct"] is True
+
+
 def test_check_constraints_present() -> None:
     from sqlalchemy import CheckConstraint
 

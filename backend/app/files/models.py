@@ -39,7 +39,15 @@ class Folder(Base):
     __tablename__ = "folders"
     __table_args__ = (
         CheckConstraint("length(name) BETWEEN 1 AND 255", name="name_length"),
-        UniqueConstraint("owner_id", "parent_id", "name", name="uq_folders_owner_parent_name"),
+        # NULLS NOT DISTINCT (PG15+): root folders (parent_id IS NULL) must also
+        # enforce per-owner name uniqueness (DATABASE.md §3.4).
+        UniqueConstraint(
+            "owner_id",
+            "parent_id",
+            "name",
+            name="uq_folders_owner_parent_name",
+            postgresql_nulls_not_distinct=True,
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

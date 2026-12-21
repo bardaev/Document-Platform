@@ -214,3 +214,68 @@ def test_deferrable_plugin_active_version(rw: psycopg.Connection) -> None:
             "INSERT INTO plugins (id, name, active_version_id) "
             "VALUES (gen_random_uuid(), 'p-bad', gen_random_uuid())"
         )
+
+
+def test_root_folder_name_unique_per_owner(rw: psycopg.Connection, user_id: str) -> None:
+    # NULLS NOT DISTINCT: duplicate root folder names (parent_id IS NULL) rejected.
+    rw.execute(
+        "INSERT INTO folders (owner_id, parent_id, name) VALUES (%s, NULL, 'docs')",
+        (user_id,),
+    )
+    with pytest.raises(errors.UniqueViolation):
+        rw.execute(
+            "INSERT INTO folders (owner_id, parent_id, name) VALUES (%s, NULL, 'docs')",
+            (user_id,),
+        )
+
+
+def test_root_folders_with_different_names_allowed(rw: psycopg.Connection, user_id: str) -> None:
+    rw.execute(
+        "INSERT INTO folders (owner_id, parent_id, name) VALUES (%s, NULL, 'docs')",
+        (user_id,),
+    )
+    rw.execute(
+        "INSERT INTO folders (owner_id, parent_id, name) VALUES (%s, NULL, 'photos')",
+        (user_id,),
+    )
+    assert (
+        rw.execute("SELECT count(*) FROM folders WHERE owner_id = %s", (user_id,)).fetchone()[0]
+        == 2
+    )
+
+
+def test_same_folder_name_under_different_parents_allowed(
+    rw: psycopg.Connection, user_id: str
+) -> None:
+    parent_a = rw.execute(
+        "INSERT INTO folders (owner_id, parent_id, name) VALUES (%s, NULL, 'a') RETURNING id",
+        (user_id,),
+    ).fetchone()[0]
+    parent_b = rw.execute(
+        "INSERT INTO folders (owner_id, parent_id, name) VALUES (%s, NULL, 'b') RETURNING id",
+        (user_id,),
+    ).fetchone()[0]
+    rw.execute(
+        "INSERT INTO folders (owner_id, parent_id, name) VALUES (%s, %s, 'sub')",
+        (user_id, parent_a),
+    )
+    rw.execute(
+        "INSERT INTO folders (owner_id, parent_id, name) VALUES (%s, %s, 'sub')",
+        (user_id, parent_b),
+    )
+    assert rw.execute("SELECT count(*) FROM folders WHERE name = 'sub'").fetchone()[0] == 2
+
+
+def test_same_folder_name_different_owners_allowed(rw: psycopg.Connection, user_id: str) -> None:
+    other = rw.execute(
+        "INSERT INTO users (username, password_hash) VALUES ('folder-other', 'x') RETURNING id"
+    ).fetchone()[0]
+    rw.execute(
+        "INSERT INTO folders (owner_id, parent_id, name) VALUES (%s, NULL, 'docs')",
+        (user_id,),
+    )
+    rw.execute(
+        "INSERT INTO folders (owner_id, parent_id, name) VALUES (%s, NULL, 'docs')",
+        (other,),
+    )
+    assert rw.execute("SELECT count(*) FROM folders WHERE name = 'docs'").fetchone()[0] == 2

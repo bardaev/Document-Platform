@@ -90,6 +90,18 @@ def test_partial_and_unique_indexes_in_db(migrator: psycopg.Connection) -> None:
     assert nulls is not None and nulls[0] is True
 
 
+def test_folders_unique_constraint_nulls_not_distinct_in_db(
+    migrator: psycopg.Connection,
+) -> None:
+    # NULLS NOT DISTINCT is an index property (pg_index), linked via conindid.
+    row = migrator.execute(
+        "SELECT i.indnullsnotdistinct FROM pg_constraint c "
+        "JOIN pg_index i ON i.indexrelid = c.conindid "
+        "WHERE c.conname = 'uq_folders_owner_parent_name'"
+    ).fetchone()
+    assert row is not None and row[0] is True
+
+
 def test_events_column_privileges_in_db(migrator: psycopg.Connection) -> None:
     checks = {
         "INSERT": migrator.execute(

@@ -358,7 +358,13 @@ def upgrade() -> None:
             ondelete="RESTRICT",
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_folders")),
-        sa.UniqueConstraint("owner_id", "parent_id", "name", name="uq_folders_owner_parent_name"),
+        sa.UniqueConstraint(
+            "owner_id",
+            "parent_id",
+            "name",
+            name="uq_folders_owner_parent_name",
+            postgresql_nulls_not_distinct=True,
+        ),
     )
     op.create_table(
         "jobs",

@@ -311,3 +311,115 @@ def test_parallel_different_sha_promotes_and_gc_no_deadlock(
         rw.execute("SELECT count(*) FROM objects WHERE sha256 = %s", (stale_sha,)).fetchone()[0]
         == 0
     )
+
+
+def _gc_with_mutation_before_advisory(
+    sm: object,
+    rw: psycopg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    sha: str,
+    mutate: object,
+) -> object:
+    """Run GC; between its peek and advisory-lock acquisition, commit a change.
+
+    The barrier sits INSIDE the GC session's try_lock_sha call, i.e. after the
+    peek loaded the row into this same Session's identity map. The mutation is
+    committed by another connection before GC takes the lock, so the locked
+    re-SELECT must refresh the ORM instance (populate_existing) to see it.
+    """
+    from app.storage import locking
+    from app.storage.models import Object
+    from app.storage.service import StorageManager
+
+    manager: StorageManager = sm  # type: ignore[assignment]
+    peek_done = threading.Event()
+    proceed = threading.Event()
+    real_try = locking.try_lock_sha
+
+    def gated_try(session: object, target_sha: str) -> bool:
+        if target_sha == sha and not peek_done.is_set():
+            # Prove the row is ALREADY loaded in this GC session's identity map
+            # (the peek), so a non-refreshing re-SELECT would return stale data.
+            loaded = [
+                obj
+                for obj in session.identity_map.values()  # type: ignore[attr-defined]
+                if isinstance(obj, Object) and obj.sha256 == sha
+            ]
+            assert loaded, "GC session must have the peeked row in its identity map"
+            peek_done.set()
+            if not proceed.wait(timeout=30):
+                raise RuntimeError("mutation barrier timeout")
+        return real_try(session, target_sha)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(locking, "try_lock_sha", gated_try)
+
+    reports: list[object] = []
+    errors: list[Exception] = []
+
+    def gc_worker() -> None:
+        try:
+            reports.append(manager.gc())
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t_gc = threading.Thread(target=gc_worker)
+    t_gc.start()
+    assert peek_done.wait(timeout=30), f"GC never reached the advisory-lock step: errors={errors}"
+    mutate(rw)  # type: ignore[operator]  # committed on another connection
+    proceed.set()
+    t_gc.join(timeout=30)
+    assert not t_gc.is_alive(), "GC thread hung"
+    assert not errors, errors
+    return reports[0]
+
+
+def test_gc_reselect_refreshes_stale_refcount_from_identity_map(
+    sm: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.storage.service import StorageManager
+
+    manager: StorageManager = sm  # type: ignore[assignment]
+    payload = _png_bytes(41, 41)
+    sha, _size = _aged_zero_ref_object(manager, rw, payload)
+
+    def bump_refcount(conn: psycopg.Connection) -> None:
+        # ref_count drift WITHOUT a files row: live_reference_count stays 0,
+        # so only a REFRESHED ref_count can keep the object alive.
+        conn.execute("UPDATE objects SET ref_count = 1 WHERE sha256 = %s", (sha,))
+
+    report = _gc_with_mutation_before_advisory(manager, rw, monkeypatch, sha, bump_refcount)
+    assert report.objects_removed == 0  # type: ignore[attr-defined]
+    assert report.skipped_live == 1  # type: ignore[attr-defined]
+    assert any("refcount_drift" in e for e in report.errors)  # type: ignore[attr-defined]
+    assert manager.store.exists(sha)
+    assert rw.execute("SELECT count(*) FROM objects WHERE sha256 = %s", (sha,)).fetchone()[0] == 1
+
+
+def test_gc_reselect_refreshes_stale_created_at_from_identity_map(
+    sm: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.storage.service import StorageManager
+
+    manager: StorageManager = sm  # type: ignore[assignment]
+    payload = _png_bytes(42, 42)
+    sha, _size = _aged_zero_ref_object(manager, rw, payload)
+
+    def rejuvenate(conn: psycopg.Connection) -> None:
+        # Age change only: ref_count/live stay 0, so only a REFRESHED
+        # created_at can keep the object inside the grace period.
+        conn.execute("UPDATE objects SET created_at = now() WHERE sha256 = %s", (sha,))
+
+    report = _gc_with_mutation_before_advisory(manager, rw, monkeypatch, sha, rejuvenate)
+    assert report.objects_removed == 0  # type: ignore[attr-defined]
+    assert report.skipped_live == 1  # type: ignore[attr-defined]
+    assert not report.errors  # type: ignore[attr-defined]  # age skip, no drift
+    assert manager.store.exists(sha)
+    assert rw.execute("SELECT count(*) FROM objects WHERE sha256 = %s", (sha,)).fetchone()[0] == 1

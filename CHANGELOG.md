@@ -12,6 +12,21 @@
 ### Planned
 - Этапы 4–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.3.5] - 2026-12-23
+
+### Fixed — ЭТАП 3: аудит — устаревший identity map при повторном SELECT GC (ветка `fix/stage-3-ci`, PR #3)
+- **Причина:** в `gc_collect()` кандидат загружался peek-запросом в identity map сессии; повторный `SELECT ... FOR UPDATE SKIP LOCKED` после advisory-блокировки мог вернуть уже загруженный ORM-экземпляр **без обновления атрибутов** — проверки ref_count/created_at выполнялись на устаревших значениях, несмотря на row lock.
+- **Исправление (`gc.py`):** повторный SELECT выполняется с `execution_options(populate_existing=True)` — принудительное обновление экземпляра из БД под блокировкой. Порядок блокировок (advisory per-SHA → строка Object → flock), один кандидат за транзакцию, SKIP LOCKED, outbox/аудит/rollback не изменены.
+- **Новые детерминированные PG17-тесты (`tests/db/test_storage_lock_protocol.py`):** barrier внутри вызова `try_lock_sha` GC-сессии (после peek, до advisory) с проверкой, что строка уже находится в identity map этой же сессии; другая транзакция коммитит мутацию: (1) `ref_count 0→1` без files-строки (live=0 — только обновлённый ref_count спасает объект) → GC обязан пропустить (skipped_live, refcount_drift), файл и строка целы; (2) `created_at → now()` (омоложение вне grace) → GC обязан пропустить без drift-ошибки. Регрессионная сила доказана: без `populate_existing` оба теста падают, с исправлением — проходят.
+- Документация: STORAGE §7 (populate_existing в протоколе), TESTING §2.3 (счётчики).
+
+### Verified (фактически выполнено локально 2026-12-23)
+- backend: pytest 141/141 ✓, ruff ✓, format ✓ (119 файлов), mypy strict ✓ (65 файлов).
+- DB (реальный PG17): `make test-db` 88/88 ✓ (+2 новых); целевые concurrency/integrity/recovery наборы ×5 — 17/17 каждый ✓; доказательство регрессии: без исправления 2 новых теста падают ✓.
+- FS: `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓ (1 GiB, плоский RSS).
+- Coverage (combine host+container): storage **90%** (gate ≥85) ✓; backend **90%** (gate ≥80) ✓.
+- frontend: eslint ✓, tsc ✓, vitest 9/9 ✓, build ✓; infra: 45/45 ✓; gitleaks: no leaks ✓.
+
 ## [0.3.4] - 2026-12-23
 
 ### Fixed — ЭТАП 3: второй раунд аудита — протокол блокировок GC/orphan-cleanup (ветка `fix/stage-3-ci`, PR #3)

@@ -66,8 +66,15 @@ def gc_collect(
             continue
         # Fresh row lock in THIS transaction (the previous commit released all
         # earlier locks); SKIP LOCKED avoids waiting on in-flight references.
+        # populate_existing: the peek already loaded this row into the session
+        # identity map — without it the re-SELECT could return the STALE
+        # instance (ref_count/created_at from before the lock), defeating the
+        # eligibility re-check.
         obj = session.execute(
-            select(Object).where(Object.id == candidate.id).with_for_update(skip_locked=True)
+            select(Object)
+            .where(Object.id == candidate.id)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if obj is None:
             skipped_shas.add(sha)

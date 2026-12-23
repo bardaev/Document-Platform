@@ -87,6 +87,41 @@ def clean_tables(migrator: psycopg.Connection) -> None:
     migrator.execute(f"TRUNCATE {', '.join(DOMAIN_TABLES)} RESTART IDENTITY CASCADE")
 
 
+@pytest.fixture(autouse=True)
+def clean_storage(storage_root: Path) -> None:
+    """Reset storage FS state between tests (objects/quarantine/previews/...).
+
+    DB truncation alone is not enough: sealed objects and previews persist on
+    disk and would leak across tests (e.g. a deliberately corrupted object).
+    """
+    import os
+    import shutil
+
+    for sub in (
+        "objects",
+        "quarantine",
+        "staging/uploads",
+        "trash",
+        "metadata/previews",
+        "metadata/thumbnails",
+        "metadata/locks",
+        "work",
+    ):
+        path = storage_root / sub
+        path.mkdir(parents=True, exist_ok=True)
+        os.chmod(path, 0o755)
+        # Clear CONTENTS, never the mount point itself (bind mounts cannot be
+        # rmdir'd from inside the container). Sealed 0555 dirs are made
+        # writable first, otherwise cleanup would silently skip them.
+        for entry in path.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                for dirpath, _dirnames, _filenames in os.walk(entry):
+                    os.chmod(dirpath, 0o755)
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+
+
 @pytest.fixture
 def user_id(rw: psycopg.Connection) -> str:
     row = rw.execute(
@@ -96,3 +131,46 @@ def user_id(rw: psycopg.Connection) -> str:
     ).fetchone()
     assert row is not None
     return str(row[0])
+
+
+@pytest.fixture(scope="session")
+def storage_root() -> Path:
+    root = Path(os.environ.get("DP_STORAGE_ROOT", "/srv/document-platform"))
+    for sub in (
+        "staging/uploads",
+        "objects",
+        "quarantine",
+        "trash",
+        "metadata/previews",
+        "metadata/thumbnails",
+        "metadata/locks",
+        "work",
+        "logs",
+    ):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    return root
+
+
+@pytest.fixture(scope="session")
+def sm(storage_root: Path) -> Iterator[object]:
+    from app.core.config import get_settings
+    from app.core.db import create_sync_engine_from_settings, sync_session_factory
+    from app.storage.service import StorageManager
+
+    engine = create_sync_engine_from_settings(get_settings())
+    manager = StorageManager(storage_root, sync_session_factory(engine))
+    yield manager
+    engine.dispose()
+
+
+@pytest.fixture
+def clamav_mode(rw: psycopg.Connection) -> object:
+    def _set(mode: str) -> None:
+        rw.execute(
+            "INSERT INTO settings (key, value) VALUES ('security.clamav.mode', %s::jsonb) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            (f'"{mode}"',),
+        )
+
+    _set("off")
+    return _set

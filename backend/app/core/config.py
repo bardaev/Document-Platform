@@ -58,6 +58,12 @@ class Settings(BaseSettings):
     bootstrap_admin_password_file: Path | None = None
     bootstrap_admin_password: SecretStr | None = None
 
+    # ClamAV (stage 3 client; clamd container arrives with the production
+    # security contour, stage 20f). Unset host => scanner unavailable; in
+    # required/on modes this is fail-closed (files stay quarantined).
+    clamav_host: str | None = None
+    clamav_port: int = Field(default=3310, ge=1, le=65535)
+
     @field_validator("log_level")
     @classmethod
     def _validate_log_level(cls, value: str) -> str:

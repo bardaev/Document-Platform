@@ -27,14 +27,18 @@ services:
       - app_ro_password
       - backup_password
     volumes:
+      # Stage 3 storage tests WRITE (promote/seal/quarantine/work): rw in the
+      # isolated test profile only; dev/prod api mounts follow the ro matrix.
       - /tmp/dp-test-storage/logs:/srv/document-platform/logs
-      - /tmp/dp-test-storage/staging/uploads:/srv/document-platform/staging/uploads:ro
-      - /tmp/dp-test-storage/objects:/srv/document-platform/objects:ro
-      - /tmp/dp-test-storage/quarantine:/srv/document-platform/quarantine:ro
-      - /tmp/dp-test-storage/trash:/srv/document-platform/trash:ro
-      - /tmp/dp-test-storage/metadata:/srv/document-platform/metadata:ro
-      - /tmp/dp-test-storage/work:/srv/document-platform/work:ro
+      - /tmp/dp-test-storage/staging/uploads:/srv/document-platform/staging/uploads
+      - /tmp/dp-test-storage/objects:/srv/document-platform/objects
+      - /tmp/dp-test-storage/quarantine:/srv/document-platform/quarantine
+      - /tmp/dp-test-storage/trash:/srv/document-platform/trash
+      - /tmp/dp-test-storage/metadata:/srv/document-platform/metadata
+      - /tmp/dp-test-storage/work:/srv/document-platform/work
       - /tmp/dp-test-storage/backups:/srv/document-platform/backups:ro
+      # Disk-backed root for the 1 GiB streaming test (/tmp is tmpfs on some hosts).
+      - /var/tmp/dp-large-storage:/srv/document-platform-large
       - ../../tests/db:/app/tests_db:ro
     deploy:
       resources:

@@ -154,6 +154,66 @@ def cmd_check_storage() -> int:
     return 0
 
 
+def _storage_manager() -> object:
+    from app.core.config import get_settings
+    from app.core.db import create_sync_engine_from_settings, sync_session_factory
+    from app.storage.scan.clamav import ClamdInstreamClient
+    from app.storage.service import StorageManager
+
+    settings = get_settings()
+    engine = create_sync_engine_from_settings(settings)
+    scanner = None
+    if settings.clamav_host:
+        scanner = ClamdInstreamClient(settings.clamav_host, settings.clamav_port)
+    return StorageManager(
+        settings.storage_root, sync_session_factory(engine), clamav_scanner=scanner
+    )
+
+
+def cmd_storage_gc() -> int:
+    from app.storage.service import StorageManager
+
+    manager: StorageManager = _storage_manager()  # type: ignore[assignment]
+    report = manager.gc()
+    print(report.model_dump_json())
+    return 0
+
+
+def cmd_storage_integrity(sample: int | None, fix_safe_orphans: bool) -> int:
+    from app.storage.service import StorageManager
+
+    manager: StorageManager = _storage_manager()  # type: ignore[assignment]
+    report = manager.integrity_sweep(sample=sample, fix_safe_orphans=fix_safe_orphans)
+    print(report.model_dump_json())
+    return 0 if not report.errors else 1
+
+
+def cmd_storage_cleanup() -> int:
+    from app.storage.service import StorageManager
+
+    manager: StorageManager = _storage_manager()  # type: ignore[assignment]
+    staging = manager.cleanup_staging()
+    work = manager.cleanup_work_orphans()
+    purged = manager.purge_expired_trash()
+    print(
+        f"staging removed={staging.removed} work removed={work.removed} trash purged={len(purged)}"
+    )
+    return 0
+
+
+def cmd_storage_preview(sha: str, format_key: str, thumbnail: bool) -> int:
+    from app.storage.service import StorageManager
+
+    manager: StorageManager = _storage_manager()  # type: ignore[assignment]
+    result = (
+        manager.generate_thumbnail(sha, format_key)
+        if thumbnail
+        else manager.generate_preview(sha, format_key)
+    )
+    print(result.model_dump_json())
+    return 0 if result.status in ("generated", "exists") else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="app.cli", description="Document Platform operational CLI"
@@ -167,6 +227,15 @@ def main(argv: list[str] | None = None) -> int:
     p_admin.add_argument("--username", default=None)
     p_admin.add_argument("--password-file", default=None)
     sub.add_parser("check-storage", help="verify storage directories exist and are accessible")
+    sub.add_parser("storage-gc", help="GC mark-and-sweep (grace period from settings)")
+    p_integrity = sub.add_parser("storage-integrity", help="FS<->DB integrity sweep")
+    p_integrity.add_argument("--sample", type=int, default=None)
+    p_integrity.add_argument("--fix-safe-orphans", action="store_true")
+    sub.add_parser("storage-cleanup", help="expired staging + orphan workdirs + retention trash")
+    p_preview = sub.add_parser("storage-preview", help="generate preview/thumbnail for an object")
+    p_preview.add_argument("--sha", required=True)
+    p_preview.add_argument("--format", required=True, dest="format_key")
+    p_preview.add_argument("--thumbnail", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "migrate":
@@ -181,6 +250,14 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_bootstrap_admin(args.username, args.password_file)
         if args.command == "check-storage":
             return cmd_check_storage()
+        if args.command == "storage-gc":
+            return cmd_storage_gc()
+        if args.command == "storage-integrity":
+            return cmd_storage_integrity(args.sample, args.fix_safe_orphans)
+        if args.command == "storage-cleanup":
+            return cmd_storage_cleanup()
+        if args.command == "storage-preview":
+            return cmd_storage_preview(args.sha, args.format_key, args.thumbnail)
     except SecretError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

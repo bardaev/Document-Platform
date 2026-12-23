@@ -1,4 +1,4 @@
-# Document Platform — stage 1–2 commands.
+# Document Platform — stage 1–3 commands.
 # Run `make help` for the overview. All targets perform real actions.
 # Migrations are NEVER run automatically by `make up` (explicit operator step).
 
@@ -18,7 +18,7 @@ COMPOSE_TEST := docker compose --env-file .env -f deploy/compose/compose.yml -f 
 
 GITLEAKS_IMAGE := zricethezav/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
 
-.PHONY: help install lint format-check typecheck test test-infra test-db frontend-build build build-worker \
+.PHONY: help install lint format-check typecheck test test-infra test-db test-fs test-storage-large coverage-gate frontend-build build build-worker \
         up down ps logs config-check secrets-init secrets-check storage-init clean \
         db-roles migrate db-current db-heads seed-settings bootstrap-admin check-storage
 
@@ -34,11 +34,11 @@ install: ## Install backend (venv + locked deps) and frontend (npm ci) dependenc
 	cd frontend && npm ci --no-audit --no-fund
 
 lint: ## Ruff (backend + migrations + root tests) + ESLint (frontend)
-	cd backend && ../$(RUFF) check app tests migrations ../tests/infra ../tests/db
+	cd backend && ../$(RUFF) check app tests migrations ../tests/infra ../tests/db ../tests/fs
 	cd frontend && npx eslint .
 
 format-check: ## Ruff format check (backend + migrations + root tests)
-	cd backend && ../$(RUFF) format --check app tests migrations ../tests/infra ../tests/db
+	cd backend && ../$(RUFF) format --check app tests migrations ../tests/infra ../tests/db ../tests/fs
 
 typecheck: ## mypy strict (backend) + tsc strict (frontend)
 	cd backend && ../$(MYPY)
@@ -77,16 +77,31 @@ check-storage: ## Verify storage directories exist and are accessible (host-side
 	@root=$$(grep -E '^DP_STORAGE_ROOT=' .env 2>/dev/null | tail -1 | cut -d= -f2-); root=$${root:-/srv/document-platform}; \
 	cd backend && DP_STORAGE_ROOT=$$root ../$(PY) -m app.cli check-storage
 
-test-db: ## DB integration/migration/constraint/role tests on real PG17 (test profile, self-contained)
+test-db: ## DB integration/migration/constraint/role/storage tests on real PG17 (test profile, self-contained)
 	@test -f .env || cp .env.example .env
 	@bash deploy/scripts/secrets-init.sh
 	@bash deploy/scripts/prepare-storage.sh --root /tmp/dp-test-storage --no-user --uid $$(id -u) --gid $$(id -g)
+	@bash deploy/scripts/prepare-storage.sh --root /var/tmp/dp-large-storage --no-user --uid $$(id -u) --gid $$(id -g)
 	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) up -d --build
 	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) bash deploy/scripts/db-roles.sh $(COMPOSE_TEST)
 	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) run --rm api python -m app.cli migrate
-	@rc=0; DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) exec -T api \
-		pytest /app/tests_db -q -p no:cacheprovider || rc=$$?; \
+	@rc=0; DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) exec -T \
+		-e COVERAGE_FILE=/srv/document-platform/logs/.coverage.container \
+		api pytest /app/tests_db -q -p no:cacheprovider --cov=app --cov-report= || rc=$$?; \
+	cp /tmp/dp-test-storage/logs/.coverage.container .coverage.container 2>/dev/null || true; \
 	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) down -v --remove-orphans; exit $$rc
+
+test-fs: ## Filesystem integration tests (host: rename/EXDEV/modes/recovery/symlinks)
+	$(PYTEST) tests/fs -q -m "not large"
+
+test-storage-large: ## 1 GiB streaming/RAM test (host FS layer, disk-backed /var/tmp)
+	$(PYTEST) tests/fs -q -m large
+
+coverage-gate: ## Coverage gates (TESTING.md §3): host unit + container DB data combined
+	cd backend && COVERAGE_FILE=../.coverage.host ../$(PYTEST) -q --cov=app --cov-report=
+	$(VENV)/bin/coverage combine --keep .coverage.host .coverage.container
+	$(VENV)/bin/coverage report --include='backend/app/storage/*' --fail-under=85
+	$(VENV)/bin/coverage report --include='backend/app/*' --fail-under=80
 
 frontend-build: ## Build frontend production bundle (frontend/dist)
 	cd frontend && npm run build

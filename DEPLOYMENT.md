@@ -311,7 +311,7 @@ Restart policy: `unless-stopped`; healthcheck-зависимости через 
 |------|-----------|
 | `deploy/compose/compose.yml` | базовый стек: caddy/api/postgres/redis; сети edge/internal (`internal: true`); только caddy публикует 80/443; healthchecks; `depends_on: service_healthy`; restart `unless-stopped`; секреты — файлами (`secrets:`), не переменными |
 | `deploy/compose/compose.dev.yml` | dev-override: uvicorn `--reload` из bind-mount `backend/app`, DEBUG-логи |
-| `deploy/compose/compose.test.yml` | test-profile (D-037): проект `document-platform-test`, tmp-корень `/tmp/dp-test-storage`, уменьшенные лимиты, `restart: "no"` |
+| `deploy/compose/compose.test.yml` | test-profile (D-037): проект `document-platform-test`, tmp-корень `/tmp/dp-test-storage`, уменьшенные лимиты, `restart: "no"`. `make test-db` поднимает из него **только postgres/redis/api** — Caddy DB-тестам не нужен, host-порты 80/443 не публикуются (на GitHub runner заняты); полный профиль с Caddy (80/443, dev/LAN-режим) проверяет локальный infra-smoke `make test-infra` |
 | `deploy/Caddyfile` | dev/LAN: HTTP :80 + HTTPS localhost/127.0.0.1 (`tls internal`, `default_sni localhost`), **без HSTS**; security headers; `/healthz`, `/readyz`, `/metrics`, `/internal/*` → 404 наружу; `/api/*` → api:8000 (префикс сохраняется); SPA fallback + immutable-кэш assets |
 | `deploy/caddy/routes.caddy` | общий сниппет маршрутов; будущий tus-маршрут зафиксирован комментарием как `handle /files/tus/*` (НЕ `handle_path`, D-004) |
 | `deploy/Caddyfile.public.example` | целевой public+ACME шаблон (этап 22): домен из env, **HSTS только здесь** |

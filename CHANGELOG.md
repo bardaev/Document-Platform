@@ -12,6 +12,75 @@
 ### Planned
 - Этапы 4–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.3.5] - 2026-12-23
+
+### Fixed — ЭТАП 3: аудит — устаревший identity map при повторном SELECT GC (ветка `fix/stage-3-ci`, PR #3)
+- **Причина:** в `gc_collect()` кандидат загружался peek-запросом в identity map сессии; повторный `SELECT ... FOR UPDATE SKIP LOCKED` после advisory-блокировки мог вернуть уже загруженный ORM-экземпляр **без обновления атрибутов** — проверки ref_count/created_at выполнялись на устаревших значениях, несмотря на row lock.
+- **Исправление (`gc.py`):** повторный SELECT выполняется с `execution_options(populate_existing=True)` — принудительное обновление экземпляра из БД под блокировкой. Порядок блокировок (advisory per-SHA → строка Object → flock), один кандидат за транзакцию, SKIP LOCKED, outbox/аудит/rollback не изменены.
+- **Новые детерминированные PG17-тесты (`tests/db/test_storage_lock_protocol.py`):** barrier внутри вызова `try_lock_sha` GC-сессии (после peek, до advisory) с проверкой, что строка уже находится в identity map этой же сессии; другая транзакция коммитит мутацию: (1) `ref_count 0→1` без files-строки (live=0 — только обновлённый ref_count спасает объект) → GC обязан пропустить (skipped_live, refcount_drift), файл и строка целы; (2) `created_at → now()` (омоложение вне grace) → GC обязан пропустить без drift-ошибки. Регрессионная сила доказана: без `populate_existing` оба теста падают, с исправлением — проходят.
+- Документация: STORAGE §7 (populate_existing в протоколе), TESTING §2.3 (счётчики).
+
+### Verified (фактически выполнено локально 2026-12-23)
+- backend: pytest 141/141 ✓, ruff ✓, format ✓ (119 файлов), mypy strict ✓ (65 файлов).
+- DB (реальный PG17): `make test-db` 88/88 ✓ (+2 новых); целевые concurrency/integrity/recovery наборы ×5 — 17/17 каждый ✓; доказательство регрессии: без исправления 2 новых теста падают ✓.
+- FS: `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓ (1 GiB, плоский RSS).
+- Coverage (combine host+container): storage **90%** (gate ≥85) ✓; backend **90%** (gate ≥80) ✓.
+- frontend: eslint ✓, tsc ✓, vitest 9/9 ✓, build ✓; infra: 45/45 ✓; gitleaks: no leaks ✓.
+
+## [0.3.4] - 2026-12-23
+
+### Fixed — ЭТАП 3: второй раунд аудита — протокол блокировок GC/orphan-cleanup (ветка `fix/stage-3-ci`, PR #3)
+- **GC — потеря блокировок остальных кандидатов после commit (`gc.py`):** все кандидаты выбирались одним `FOR UPDATE SKIP LOCKED` через `.all()`, а `commit()` внутри цикла освобождал блокировки ВСЕХ строк транзакции — следующие кандидаты обрабатывались без блокировки. Исправлено: **один кандидат за транзакцию** с повторным выбором: peek → `pg_try_advisory_xact_lock(hashtext(sha))` → свежий `FOR UPDATE SKIP LOCKED` по id → перепроверка ref_count/live-ссылок/возраста под обеими блокировками → удаление файла под блокировками до коммита → строка+outbox+аудит+коммит. Пропущенные/занятые SHA исключаются из повторного выбора (без зацикливания); SKIP LOCKED и параллелизм разных SHA сохранены; ошибки FS → rollback без удаления строки.
+- **Integrity sweep — гонка «повторная проверка строки → удаление файла» (`integrity.py`):** между SELECT об отсутствии строки и `store.remove()` promote мог закоммитить строку и ready-ссылку. Исправлено: весь интервал проверка→удаление защищён **той же per-SHA advisory-блокировкой**, что и promote/GC, включая случай отсутствующей строки; блокировка удерживается до коммита на каждого сироту.
+- **Единый механизм синхронизации (`app/storage/locking.py`, новый):** transaction-scoped advisory-блокировки PostgreSQL `pg_advisory_xact_lock(hashtext(sha256))` — crash-safe (освобождение при commit/rollback/обрыве), работают до появления строки Object. Глобальный порядок блокировок на всех путях: **advisory per-SHA → строка Object (FOR UPDATE/upsert) → flock ObjectStore**; flock не удерживается при захвате advisory (инверсий нет). Promote берёт advisory первой в `_attach_object` (`service.py`) — механизм общий для GC, promote и orphan-cleanup, не только для одного пути. Коллизии hashtext — лишь редкая лишняя сериализация unrelated SHA.
+- **Новые детерминированные PG17-тесты (`tests/db/test_storage_lock_protocol.py`):** (1) два старых zero-ref объекта, barrier на удалении первого: после commit первого кандидата GC удерживает СВЕЖУЮ блокировку второго — promote второго SHA блокируется (старый протокол это нарушал), после release GC удаляет, promote re-sealит → ready-файл с физическим объектом, ref_count=1; (2) старый сирот без строки, barrier непосредственно перед физическим удалением (после повторной проверки): promote того же SHA блокируется в окне, после release sweep удаляет, promote re-sealит → ready с объектом; (3) параллельные promote разных SHA + GC — без deadlock, оба ready с файлами, посторонний старый объект собран.
+- Документация: STORAGE §7 (фактический протокол, порядок блокировок, per-candidate транзакции, защищённое окно orphan-cleanup), TESTING §2.3 (счётчики).
+
+### Verified (фактически выполнено локально 2026-12-23)
+- backend: pytest 141/141 ✓, ruff ✓, format ✓ (119 файлов), mypy strict ✓ (65 файлов).
+- DB (реальный PG17): `make test-db` 86/86 ✓ (+3 новых); целевые concurrency/integrity/recovery наборы ×5 — 15/15 каждый ✓.
+- FS: `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓ (1 GiB, плоский RSS).
+- Coverage (combine host+container): storage **90%** (gate ≥85) ✓; backend **90%** (gate ≥80) ✓.
+- frontend: eslint ✓, tsc ✓, vitest 9/9 ✓, build ✓; infra: 45/45 ✓; gitleaks: no leaks ✓.
+
+## [0.3.3] - 2026-12-23
+
+### Fixed — ЭТАП 3: блокирующие замечания независимого аудита Storage Manager (ветка `fix/stage-3-ci`, PR #3)
+- **Integrity sweep — защита живых объектов от удаления (`integrity.py`):** `known_shas` строился только из выборки `sample`, и при `fix_safe_orphans=True` объекты вне выборки ошибочно признавались сиротами и удалялись. Теперь определение сирот всегда использует **полный** набор SHA из БД (отдельный лёгкий запрос), `sample` ограничивает только проход проверки целостности; перед удалением сироты отсутствие строки дополнительно перепроверяется (защита от promote, закоммитившего ссылку во время обхода). Защита на уровне функции, не только CLI.
+- **GC/promote — гонка удаления (`gc.py`, `service.py`):** GC коммитил удаление строки, а файл удалял после коммита; в этом окне promote того же SHA мог создать ready-файл, ссылающийся на файл, который GC затем удалит. Новый единый протокол (единый порядок блокировок, per-SHA): GC блокирует строку `FOR UPDATE SKIP LOCKED`, перепроверяет пригодность под блокировкой (ref_count/live-ссылки/возраст), удаляет файл **под блокировкой строки до коммита**, затем удаляет строку и коммитит. Promote сериализуется на той же строке через lock-or-insert upsert (`ON CONFLICT DO UPDATE` вместо `DO NOTHING` — берёт блокировку существующей строки) и под блокировкой перепроверяет наличие файла с re-seal из своего источника. Crash между unlink и коммитом → откат, строка с ref_count=0 переживает, новый promote re-sealит; crash после коммита → promote создаёт объект заново. Параллельность разных SHA не ухудшена (SKIP LOCKED, построчные блокировки).
+- **SHA256 при seal/дедуп (`objects.py`, `service.py`):** `seal_from` доверял переданным sha256/size и проверял у существующего объекта только размер. Теперь источник потоково перепроверяется (SHA256+размер, чанки 8 MiB) перед размещением, а существующий объект принимается как цель дедупликации только после проверки фактического содержимого; несовпадение → `ObjectCorrupted`, ничего не размещается/не перезаписывается. `complete_promote` проверяет содержимое quarantine (через seal_from) и существующего объекта (`verify`) — повреждённое содержимое не переводит файл в ready. Fail-closed сканирования не ослаблен.
+- **Preview — атомарная публикация (`preview.py`):** дефект подтверждён: страницы публиковались по одной, сбой следующей страницы оставлял частичный набор, который затем принимался за `exists`. Теперь весь набор конвертируется во временный каталог и публикуется атомарным rename с маркером завершённости `.complete`; `exists` только при маркере; частичный/legacy-каталог перегенерируется; сбой любой страницы не публикует ничего и не оставляет временных каталогов (исправлена также утечка publish-temp при failed-return). Контракт `PreviewResult` и форматы не изменены.
+- **Тестовая инфраструктура:** `tests/db/conftest.py` регистрирует единую метадату (`app.models`) — FK-резолв не зависит от порядка запуска файлов (обнаружено целевыми прогонами).
+- **Новые регрессионные тесты:** unit — seal reject (неверный SHA при том же размере; повреждённый существующий объект; потоковая проверка >8 MiB), атомарность preview (сбой страницы не публикует ничего; partial-legacy не `exists`; сбой рендера без staging); DB (реальный PG17) — sample=1/None не удаляет объекты со строками + настоящий сирот удаляется; строка, закоммиченная во время обхода, защищает сироту; детерминированная гонка GC/promote через events (promote блокируется под блокировкой GC, затем re-seal; ready-файл всегда с физическим объектом; ref_count=1); upsert-блокировка строки пропускается GC; crash после unlink до коммита восстанавливается; complete_promote отвергает tampered quarantine и повреждённый существующий объект; promote-дедуп с повреждённым объектом падает с ObjectCorrupted.
+- Документация: STORAGE §4/§7/§11 (протокол GC, верификация seal, sample-защита, атомарность превью), TESTING §2.3 (счётчики).
+
+### Verified (фактически выполнено локально 2026-12-23)
+- backend: pytest 141/141 ✓ (+6 новых unit), ruff ✓, format ✓ (117 файлов), mypy strict ✓ (64 файла).
+- DB (реальный PG17): `make test-db` 83/83 ✓ (+8 новых); целевые GC/promote/integrity/recovery прогоны ×5 — 12/12 каждый ✓ (повторяемость).
+- FS: `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓ (1 GiB, плоский RSS).
+- Coverage (combine host+container): storage **90%** (gate ≥85) ✓; backend **90%** (gate ≥80) ✓.
+- frontend: eslint ✓, tsc ✓, vitest 9/9 ✓, build ✓; infra: 45/45 ✓; gitleaks: no leaks ✓.
+
+## [0.3.2] - 2026-12-23
+
+### Fixed — ЭТАП 3: Database job CI, конфликт host-портов (ветка `fix/stage-3-ci`, PR #3)
+- **Причина:** `make test-db` поднимал весь test-profile, включая Caddy с публикацией host-портов 80/443; на GitHub runner порт 443 занят → `failed to bind host port 0.0.0.0:443/tcp: address already in use` (CI run 51403035156).
+- **Решение:** DB-интеграционным тестам Caddy не нужен — `make test-db` поднимает только `postgres redis api` (явные сервисы в `up -d --build`); host-порты 80/443 в этом прогоне не публикуются. Compose-файлы, dev/prod-конфигурация и пороги coverage не изменены; PDF-тест и coverage-gate (фиксы [0.3.1]) не затронуты. Полный test-profile с Caddy (SPA 80/443, изоляция портов, publishers только caddy) по-прежнему проверяет локальный infra-smoke `make test-infra` — проверки безопасности не ослаблены.
+- Документация: TESTING §2.3 (состав test-db), DEPLOYMENT §11 (test-profile).
+
+## [0.3.1] - 2026-12-23
+
+### Fixed — ЭТАП 3: ошибки GitHub Actions CI (ветка `fix/stage-3-ci`)
+- **`test_pdf_oversized_json_branch` (backend job):** тест вызывал настоящий `check_pdf()` и зависел от наличия qpdf на хосте; на GitHub runner qpdf отсутствует → `ToolUnavailable` вместо проверяемой ветки. Тест изолирован от внешней утилиты: `monkeypatch` подменяет `shutil.which` и `subprocess.Popen` фейком, stdout превышает уменьшенный `MAX_JSON_BYTES` — проверяется именно ветка `pdf_too_complex`. Fail-closed поведение production-кода (`qpdf обязателен, иначе ToolUnavailable`) не изменено; тест проходит и при отсутствии qpdf в PATH.
+- **`make coverage-gate` (database job):** Makefile предполагал `backend/.venv`, а CI ставит зависимости системным pip → `../backend/.venv/bin/pytest: No such file or directory`. Инструменты gate выбираются по наличию venv: локально `backend/.venv/bin/{pytest,coverage}`, в CI — `pytest`/`coverage` из PATH. Объединение host unit + container DB coverage и пороги сохранены (storage ≥85%, backend ≥80%; фактически 89%/90%).
+- **Идемпотентность coverage-gate:** `coverage report` неявно выполняет повторный combine parallel-файлов `.coverage.*` и без `--keep-combined` удалял входные `.coverage.host`/`.coverage.container` → повторный прогон падал («non-existent path»). В report добавлен `--keep-combined`; gate перезапускаем в обоих режимах, входные данные сохраняются.
+
+### Verified (фактически выполнено локально 2026-12-23)
+- backend: pytest 135/135 ✓ (включая исправленный тест; он же ✓ с пустым PATH без qpdf), ruff ✓, format ✓, mypy strict ✓ (64 файла).
+- frontend: eslint ✓, tsc ✓, vitest 9/9 ✓, production build ✓; infra: 45/45 ✓.
+- `make test-db` (реальный PG17): 75/75 ✓; `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓ (1 GiB, плоский RSS).
+- `make coverage-gate`: venv-режим ×2 ✓ и CI-режим (системные инструменты в PATH, venv отсутствует) ×2 ✓ — storage 89% (≥85), backend 90% (≥80); gitleaks: no leaks ✓.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added — ЭТАП 3: Storage Manager (ветка `stage/3-storage`, подготовлен к независимой проверке)

@@ -66,7 +66,7 @@ tusd 2 (протокол tus 1.0.0) — sidecar за Caddy (`/files/tus/`). Exte
 - `GET /files/{id}/download`: авторизация → `Storage Manager.open_range` → StreamingResponse чанками 8 MiB. Файл целиком в RAM не читается.
 - Range: один диапазон `bytes=start-end`; 206 + `Content-Range`; невалидный диапазон → 416; `Accept-Ranges: bytes`; ETag = SHA256; `If-None-Match` → 304; `If-Range` защищает от смены объекта.
 - `Content-Disposition: attachment; filename*=UTF-8''<sanitized>`; MIME — определённый по сигнатуре (не по расширению).
-- Превью: `metadata/previews/<sha>/page-0001.webp` (MuPDF render → libvips), thumbnails 320px; генерируются maintenance-задачей по `file.ready`; при отсутствии — 404 + UI fallback; регенерация по запросу.
+- Превью: `metadata/previews/<sha>/page-0001.webp` (MuPDF render → libvips), thumbnails 320px; генерируются maintenance-задачей по `file.ready`; при отсутствии — 404 + UI fallback; регенерация по запросу. Публикация атомарна: полный набор страниц конвертируется во временный каталог и публикуется rename'ом целиком с маркером завершённости (`.complete`); сбой любой страницы не публикует ничего, частичный набор никогда не считается готовым (`exists` только при маркере).
 - Большие файлы: sendfile-оптимизация где возможно; backpressure через async-стрим; лимит одновременных отдач на пользователя (admission) для защиты диска/сети.
 
 ## 5. Work-каталоги задач
@@ -89,13 +89,15 @@ tusd 2 (протокол tus 1.0.0) — sidecar за Caddy (`/files/tus/`). Exte
 GC (maintenance-задача, ежедневно + по запросу):
 
 1. **Mark**: собрать все `files.object_id` со статусами != deleted, активные `job_inputs/outputs`, quarantine-ссылки.
-2. **Sweep**: объекты с `ref_count=0` и `created_at < now()-7d` → удалить файл + строку (транзакция: сначала строка, потом файл; сирота-файл без строки допустима и подберётся следующим проходом).
+2. **Sweep**: объекты с `ref_count=0` и `created_at < now()-7d`. **Единый протокол синхронизации GC / promote / orphan-cleanup одного SHA** (`app/storage/locking.py`): per-SHA transaction-scoped advisory-блокировки PostgreSQL `pg_advisory_xact_lock(hashtext(sha256))` — работают и когда строки Object ещё нет, освобождаются при commit/rollback/обрыве соединения (crash-safe). Глобальный порядок блокировок (одинаков на всех путях, без инверсий): **(1) advisory per-SHA → (2) строка Object (FOR UPDATE / lock-or-insert upsert) → (3) flock ObjectStore** (краткие FS-секции; flock никогда не удерживается при захвате advisory). GC обрабатывает **по одному кандидату за транзакцию** (commit освобождает все блокировки транзакции — массовая предвыборка недопустима): peek кандидата → `pg_try_advisory_xact_lock` (занятый SHA пропускается) → свежий `FOR UPDATE SKIP LOCKED` с `populate_existing=True` (повторный SELECT обязан обновить ORM-экземпляр из БД: peek уже загрузил строку в identity map сессии, без принудительного обновления проверки видели бы устаревшие ref_count/created_at) → перепроверка пригодности (ref_count/live-ссылки/возраст) под обеими блокировками → **удаление файла под блокировками ДО коммита** → удаление строки + outbox/аудит + коммит. Promote того же SHA берёт ту же advisory-блокировку первой в `_attach_object`, затем lock-or-insert upsert и под блокировками перепроверяет наличие файла с re-seal из собственного источника. Разные SHA параллельны (try-advisory + SKIP LOCKED); коллизии hashtext дают лишь редкую лишнюю сериализацию, не корректность. Crash между unlink и коммитом → откат (блокировки освобождаются): строка остаётся с ref_count=0 (ready-ссылок нет), отсутствующий файл фиксирует integrity sweep, новый promote re-sealит объект; crash после коммита → нет ни строки, ни файла, promote создаёт объект заново. Ни одно чередование не оставляет ready-файл без физического объекта.
 3. **Staging**: upload_sessions expired → удалить файлы staging.
 4. **Work**: осиротевшие workdir терминальных задач > 24 ч.
 5. **Metadata**: превью/OCR-кэш для удалённых объектов; общий лимит размера metadata/ (LRU-очистка при превышении, регенерируемо).
 6. Отчёт GC: удалено объектов/байт, ошибки → событие `system.maintenance` + аудит.
 
-Периодическая сверка FS ↔ БД (integrity_audit): файлы без строк, строки без файлов, mismatch SHA256, ref_count drift → отчёт + авто-исправление только для безопасных случаев (сироты staging/work), расхождения пользовательских данных — alert админу, без автоудаления.
+Периодическая сверка FS ↔ БД (integrity_audit): файлы без строк, строки без файлов, mismatch SHA256, ref_count drift → отчёт + авто-исправление только для безопасных случаев (сироты staging/work), расхождения пользовательских данных — alert админу, без автоудаления. `sample` ограничивает **только** проход проверки целостности; определение сирот всегда использует полный набор SHA из БД (объект вне выборки — не сирота). Очистка сирот синхронизирована с promote тем же per-SHA advisory-протоколом: блокировка берётся **до** повторной проверки отсутствия строки и удерживается через физическое удаление до коммита — весь интервал «проверка → удаление» защищён, в том числе когда строки ещё нет; promote, ожидающий блокировку, после её освобождения re-sealит удалённый файл под своей блокировкой. Свежие сироты (mtime моложе grace) и DB-backed объекты не удаляются.
+
+Размещение/дедуп (`seal_from`): источник потоково перепроверяется (SHA256 + размер, чанки 8 MiB) перед размещением; существующий объект принимается как цель дедупликации только после проверки его фактического содержимого (SHA256 + размер). Повреждённый объект или несовпадающий источник → `ObjectCorrupted`, ничего не размещается и не перезаписывается; `complete_promote` не переводит файл в ready при несовпадении содержимого quarantine или существующего объекта с записью в БД.
 
 ## 8. Ёмкость и файловая система
 
@@ -127,12 +129,12 @@ GC (maintenance-задача, ежедневно + по запросу):
 
 Реализовано в `backend/app/storage/` (публичный интерфейс — `service.py`, `StorageManager`):
 
-- Объекты: контент-адресуемость SHA256 (потоково, чанки 8 MiB), дедуп, транзакционный `ref_count`, seal 0444/0555; неизменяемость результатов.
-- Promote staging→quarantine→objects с crash-safety (hardlink+rename, источник живёт до коммита; восстановление `complete_promote`); идемпотентность по upload_session; сверка declared/actual size (допуск 1%).
+- Объекты: контент-адресуемость SHA256 (потоково, чанки 8 MiB), дедуп, транзакционный `ref_count`, seal 0444/0555; неизменяемость результатов. Seal/дедуп проверяют фактическое содержимое (SHA256+размер) источника и существующего объекта (§7); повреждённый объект не принимается как результат дедупликации.
+- Promote staging→quarantine→objects с crash-safety (hardlink+rename, источник живёт до коммита; восстановление `complete_promote` с проверкой содержимого quarantine); идемпотентность по upload_session; сверка declared/actual size (допуск 1%). Гонки GC/promote и orphan-cleanup одного SHA закрыты единым протоколом блокировок (`app/storage/locking.py`, §7).
 - Структурный scan (`scan/`: сигнатуры, PDF/ZIP/XML/OLE/image-проверки, zip-бомбы, активный контент) + ClamAV INSTREAM-клиент с режимами off/on/required (fail-closed; контейнер clamd — этап 20f, FILE_SECURITY §6).
 - Workdir задач, trash/restore/purge + retention, GC mark-and-sweep (grace из settings), integrity sweep FS↔БД, очистка сирот staging/work, превью/thumbnails (MuPDF→libvips) в `metadata/`.
 - Все мутации — транзакционно с outbox-событиями (`events/outbox.py`, D-002; relay — этап 7) и аудитом (`audit/recorder.py`); runtime-настройки читаются из PG (`core/settings_repo.py`).
 
 Операционные команды (до появления планировщика maintenance-задач, этап 6+): `python -m app.cli storage-gc | storage-integrity [--sample N] [--fix-safe-orphans] | storage-cleanup | storage-preview --sha … --format … [--thumbnail]`. Сервисные операции выполняются в API-процессе/CLI синхронно; образ API содержит запинненные qpdf/mupdf-tools/libvips-tools (D-043).
 
-Покрытие storage — 89% (gate ≥85%, host unit + реальный PG17 combine); тесты: `make test`, `make test-db`, `make test-fs`, `make test-storage-large` (1 GiB, плоский RSS), `make coverage-gate`.
+Покрытие storage — 90% (gate ≥85%, host unit + реальный PG17 combine); тесты: `make test`, `make test-db`, `make test-fs`, `make test-storage-large` (1 GiB, плоский RSS), `make coverage-gate`.

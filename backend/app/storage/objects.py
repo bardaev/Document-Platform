@@ -81,19 +81,25 @@ class ObjectStore:
     def seal_from(self, source: Path, sha256: str, size: int) -> Path:
         """Place verified content as an immutable object (idempotent dedup).
 
-        `source` is a staging/quarantine/work file already hashed to `sha256`.
-        If the object exists with matching size, this is a no-op (dedup);
-        a size mismatch is reported as corruption and never overwritten.
-        Returns the object path. The source is consumed only when placed.
+        The source is re-hashed here (streaming, fixed chunks): placement and
+        dedup never trust caller-supplied sha256/size alone. An existing
+        object is accepted as a dedup target only after its actual content
+        matches sha256 AND size; a corrupted existing object raises
+        ObjectCorrupted instead of being served as a dedup result. Mismatches
+        never overwrite or place anything. Returns the object path; the
+        source is consumed only when placed.
         """
+        actual_sha, actual_size = stream_sha256_file(source)
+        if actual_sha != sha256 or actual_size != size:
+            raise ObjectCorrupted(
+                f"source content does not match expected sha256/size for {sha256[:12]}…"
+            )
         target = self.object_path(sha256)
         with self._locked():
             if target.exists():
-                existing_size = target.stat().st_size
-                if existing_size != size:
-                    raise ObjectCorrupted(
-                        f"existing object size {existing_size} != {size} for {sha256[:12]}…"
-                    )
+                existing_sha, existing_size = stream_sha256_file(target)
+                if existing_sha != sha256 or existing_size != size:
+                    raise ObjectCorrupted(f"existing object content mismatch for {sha256[:12]}…")
                 return target
             changed = self._unseal_parents(target)
             try:

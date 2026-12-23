@@ -82,7 +82,10 @@ test-db: ## DB integration/migration/constraint/role/storage tests on real PG17 
 	@bash deploy/scripts/secrets-init.sh
 	@bash deploy/scripts/prepare-storage.sh --root /tmp/dp-test-storage --no-user --uid $$(id -u) --gid $$(id -g)
 	@bash deploy/scripts/prepare-storage.sh --root /var/tmp/dp-large-storage --no-user --uid $$(id -u) --gid $$(id -g)
-	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) up -d --build
+	@# DB tests need only postgres/redis/api: skip caddy so the run never binds
+	@# host 80/443 (occupied on GitHub runners). Full test profile incl. caddy
+	@# is exercised by the local infra smoke test (make test-infra).
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) up -d --build postgres redis api
 	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) bash deploy/scripts/db-roles.sh $(COMPOSE_TEST)
 	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) run --rm api python -m app.cli migrate
 	@rc=0; DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) exec -T \
@@ -97,11 +100,18 @@ test-fs: ## Filesystem integration tests (host: rename/EXDEV/modes/recovery/syml
 test-storage-large: ## 1 GiB streaming/RAM test (host FS layer, disk-backed /var/tmp)
 	$(PYTEST) tests/fs -q -m large
 
+# coverage-gate tools: project venv locally; CI installs deps with system pip
+# (no backend/.venv on the runner) — fall back to tools on PATH.
+COV_PYTEST := $(if $(wildcard $(VENV)/bin/pytest),../$(VENV)/bin/pytest,pytest)
+COVERAGE := $(if $(wildcard $(VENV)/bin/coverage),$(VENV)/bin/coverage,coverage)
+
 coverage-gate: ## Coverage gates (TESTING.md §3): host unit + container DB data combined
-	cd backend && COVERAGE_FILE=../.coverage.host ../$(PYTEST) -q --cov=app --cov-report=
-	$(VENV)/bin/coverage combine --keep .coverage.host .coverage.container
-	$(VENV)/bin/coverage report --include='backend/app/storage/*' --fail-under=85
-	$(VENV)/bin/coverage report --include='backend/app/*' --fail-under=80
+	cd backend && COVERAGE_FILE=../.coverage.host $(COV_PYTEST) -q --cov=app --cov-report=
+	$(COVERAGE) combine --keep .coverage.host .coverage.container
+	@# report implicitly re-combines .coverage.* parallel files; --keep-combined
+	@# preserves the host/container inputs so the gate is re-runnable.
+	$(COVERAGE) report --keep-combined --include='backend/app/storage/*' --fail-under=85
+	$(COVERAGE) report --keep-combined --include='backend/app/*' --fail-under=80
 
 frontend-build: ## Build frontend production bundle (frontend/dist)
 	cd frontend && npm run build

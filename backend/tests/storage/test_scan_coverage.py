@@ -288,6 +288,23 @@ def test_pdf_oversized_json_branch(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     from tests.storage import fixtures
 
     monkeypatch.setattr(pdf_checks, "MAX_JSON_BYTES", 10)
+
+    # Isolate from the real qpdf binary (absent on CI runners): fake the
+    # process so stdout exceeds the patched cap and the size branch fires.
+    class _FakeStdout:
+        def read(self, size: int) -> bytes:
+            return b"x" * size
+
+    class _FakePopen:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.stdout = _FakeStdout()
+            self.returncode = 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    monkeypatch.setattr(pdf_checks.shutil, "which", lambda name: "/usr/bin/qpdf")
+    monkeypatch.setattr(pdf_checks.subprocess, "Popen", _FakePopen)
     pdf = tmp_path / "ok.pdf"
     pdf.write_bytes(fixtures.MINIMAL_PDF)
     verdict = pdf_checks.check_pdf(pdf)

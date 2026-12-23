@@ -29,7 +29,7 @@ from app.audit import recorder
 from app.core.settings_repo import get_setting
 from app.events import outbox
 from app.files.models import File, UploadSession
-from app.storage import cleanup, gc, integrity, refs, trash
+from app.storage import cleanup, gc, integrity, locking, refs, trash
 from app.storage.errors import (
     InvalidPath,
     ObjectNotFound,
@@ -259,9 +259,14 @@ class StorageManager:
         if not report.ready_allowed:
             raise ScanFailed("scan report does not allow ready")
         quarantine_path = self.store.quarantine_path(file.sha256)
-        if not self.store.exists(file.sha256):
+        if self.store.exists(file.sha256):
+            # Dedup target must be proven intact, not merely present.
+            self.store.verify(file.sha256, file.size)
+        else:
             if not quarantine_path.is_file():
                 raise StorageError("no source available to re-seal object")
+            # seal_from re-hashes the quarantine source: content altered after
+            # the scan report was saved is rejected, never promoted to ready.
             self.store.seal_from(quarantine_path, file.sha256, file.size)
         obj = self._attach_object(session, file, file.sha256, file.size, report)
         session.commit()
@@ -300,10 +305,20 @@ class StorageManager:
     ) -> Object:
         from app.storage.paths import object_relpath
 
+        # Per-SHA advisory lock FIRST (global order: advisory -> row -> flock,
+        # see app/storage/locking.py). Shared with GC and orphan cleanup; it
+        # also covers the case where no objects row exists yet.
+        locking.lock_sha(session, sha)
+        # Lock-or-insert upsert: DO UPDATE takes the row lock on an existing
+        # row (a no-op write), serializing with GC's FOR UPDATE on the same
+        # SHA. If GC holds the lock and deletes+commits, the conflict vanishes
+        # and this becomes a plain INSERT. Either way we hold the row lock
+        # before touching the filesystem, so GC can never unlink a file we
+        # are about to reference (GC unlinks under the same locks, pre-commit).
         session.execute(
             pg_insert(Object)
             .values(sha256=sha, size=size, storage_path=object_relpath(sha), ref_count=0)
-            .on_conflict_do_nothing(index_elements=["sha256"])
+            .on_conflict_do_update(index_elements=["sha256"], set_={"sha256": sha})
         )
         obj = session.execute(
             select(Object).where(Object.sha256 == sha).with_for_update()

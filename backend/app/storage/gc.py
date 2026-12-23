@@ -2,23 +2,26 @@
 
 Sweep candidates: ref_count=0 AND created_at older than grace (7 days).
 
-GC/promote synchronization protocol (single lock order, per SHA):
-  1. Lock the candidate row (FOR UPDATE SKIP LOCKED) — never blocks promotes
-     of other SHAs; a row locked by an in-flight promote is skipped.
-  2. Re-verify eligibility UNDER the lock (ref_count, live references, age).
-  3. Remove the physical file WHILE STILL HOLDING the row lock, BEFORE the
-     commit. Promote of the same SHA serializes on the same row lock (its
-     lock-or-insert upsert waits here) and afterwards re-checks existence
-     under the lock, re-sealing from its own source when the file is gone.
-  4. Delete the row + outbox/audit and commit.
+GC/promote synchronization protocol (shared with promote and orphan cleanup,
+see app/storage/locking.py for the global lock order):
+  ONE candidate per transaction. A commit releases ALL row locks of the
+  transaction, so candidates are never pre-loaded in bulk: each iteration
+  peeks the next candidate, takes the per-SHA advisory lock (try, non
+  blocking), then re-selects the row FOR UPDATE SKIP LOCKED and re-verifies
+  eligibility UNDER both locks (ref_count, live references, age). The
+  physical file is removed while holding the locks, BEFORE the commit; the
+  row delete + outbox/audit commit together. Promote of the same SHA takes
+  the same advisory lock first (lock-or-insert upsert under it) and re-seals
+  from its own source when the file is gone, so no interleaving leaves a
+  ready file without its physical object. Other SHAs stay parallel
+  (SKIP LOCKED + try-advisory; locked/in-flight candidates are skipped).
 
 Crash semantics: a crash between unlink and commit rolls the transaction
-back — the row survives with ref_count=0 (no ready file can reference it),
-the missing file is reported by the integrity sweep, and any new promote of
-the same SHA re-seals it under the row lock. A crash after commit leaves
-neither row nor file; promote creates a fresh object. No interleaving leaves
-a ready file pointing at a missing object. Objects with live references are
-NEVER removed.
+back (advisory and row locks release) — the row survives with ref_count=0
+(no ready file can reference it), the missing file is reported by the
+integrity sweep, and any new promote of the same SHA re-seals it under the
+locks. A crash after commit leaves neither row nor file; promote creates a
+fresh object. Objects with live references are NEVER removed.
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ from sqlalchemy.orm import Session
 
 from app.audit import recorder
 from app.events import outbox
-from app.storage import refs
+from app.storage import locking, refs
 from app.storage.models import Object
 from app.storage.objects import ObjectStore
 from app.storage.results import GcReport
@@ -46,30 +49,47 @@ def gc_collect(
 ) -> GcReport:
     report = GcReport()
     cutoff = (now or datetime.now(UTC)) - timedelta(days=grace_days)
-    stmt = (
-        select(Object)
-        .where(Object.ref_count == 0, Object.created_at < cutoff)
-        .with_for_update(skip_locked=True)
-    )
-    if limit is not None:
-        stmt = stmt.limit(limit)
-    candidates = session.execute(stmt).scalars().all()
-    for obj in candidates:
-        # Eligibility re-check under the row lock: a reference or age change
-        # committed before we acquired the lock must keep the object alive.
+    skipped_shas: set[str] = set()
+    processed = 0
+    while limit is None or processed < limit:
+        peek = select(Object).where(Object.ref_count == 0, Object.created_at < cutoff)
+        if skipped_shas:
+            peek = peek.where(Object.sha256.not_in(skipped_shas))
+        candidate = session.execute(peek.order_by(Object.sha256).limit(1)).scalar_one_or_none()
+        if candidate is None:
+            break
+        sha = candidate.sha256
+        # Advisory lock FIRST (same order as promote); skip SHAs being promoted.
+        if not locking.try_lock_sha(session, sha):
+            skipped_shas.add(sha)
+            session.rollback()
+            continue
+        # Fresh row lock in THIS transaction (the previous commit released all
+        # earlier locks); SKIP LOCKED avoids waiting on in-flight references.
+        obj = session.execute(
+            select(Object).where(Object.id == candidate.id).with_for_update(skip_locked=True)
+        ).scalar_one_or_none()
+        if obj is None:
+            skipped_shas.add(sha)
+            session.rollback()
+            continue
+        processed += 1
+        # Eligibility re-check under advisory + row lock.
         live = refs.live_reference_count(session, obj.id)
         if obj.ref_count != 0 or live > 0 or obj.created_at >= cutoff:
             report.skipped_live += 1
             if obj.ref_count != 0 or live > 0:
                 report.errors.append(f"refcount_drift:{obj.sha256[:12]}:live={live}")
+            skipped_shas.add(sha)
             session.rollback()
             continue
-        sha, size = obj.sha256, obj.size
-        # Physical removal under the row lock, before commit (see module doc).
+        size = obj.size
+        # Physical removal under both locks, before commit (see module doc).
         try:
             store.remove(sha)
         except Exception as exc:
             report.errors.append(f"fs_remove_failed:{sha[:12]}:{type(exc).__name__}")
+            skipped_shas.add(sha)
             session.rollback()
             continue
         session.delete(obj)

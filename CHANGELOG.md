@@ -12,6 +12,22 @@
 ### Planned
 - Этапы 4–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.3.4] - 2026-12-23
+
+### Fixed — ЭТАП 3: второй раунд аудита — протокол блокировок GC/orphan-cleanup (ветка `fix/stage-3-ci`, PR #3)
+- **GC — потеря блокировок остальных кандидатов после commit (`gc.py`):** все кандидаты выбирались одним `FOR UPDATE SKIP LOCKED` через `.all()`, а `commit()` внутри цикла освобождал блокировки ВСЕХ строк транзакции — следующие кандидаты обрабатывались без блокировки. Исправлено: **один кандидат за транзакцию** с повторным выбором: peek → `pg_try_advisory_xact_lock(hashtext(sha))` → свежий `FOR UPDATE SKIP LOCKED` по id → перепроверка ref_count/live-ссылок/возраста под обеими блокировками → удаление файла под блокировками до коммита → строка+outbox+аудит+коммит. Пропущенные/занятые SHA исключаются из повторного выбора (без зацикливания); SKIP LOCKED и параллелизм разных SHA сохранены; ошибки FS → rollback без удаления строки.
+- **Integrity sweep — гонка «повторная проверка строки → удаление файла» (`integrity.py`):** между SELECT об отсутствии строки и `store.remove()` promote мог закоммитить строку и ready-ссылку. Исправлено: весь интервал проверка→удаление защищён **той же per-SHA advisory-блокировкой**, что и promote/GC, включая случай отсутствующей строки; блокировка удерживается до коммита на каждого сироту.
+- **Единый механизм синхронизации (`app/storage/locking.py`, новый):** transaction-scoped advisory-блокировки PostgreSQL `pg_advisory_xact_lock(hashtext(sha256))` — crash-safe (освобождение при commit/rollback/обрыве), работают до появления строки Object. Глобальный порядок блокировок на всех путях: **advisory per-SHA → строка Object (FOR UPDATE/upsert) → flock ObjectStore**; flock не удерживается при захвате advisory (инверсий нет). Promote берёт advisory первой в `_attach_object` (`service.py`) — механизм общий для GC, promote и orphan-cleanup, не только для одного пути. Коллизии hashtext — лишь редкая лишняя сериализация unrelated SHA.
+- **Новые детерминированные PG17-тесты (`tests/db/test_storage_lock_protocol.py`):** (1) два старых zero-ref объекта, barrier на удалении первого: после commit первого кандидата GC удерживает СВЕЖУЮ блокировку второго — promote второго SHA блокируется (старый протокол это нарушал), после release GC удаляет, promote re-sealит → ready-файл с физическим объектом, ref_count=1; (2) старый сирот без строки, barrier непосредственно перед физическим удалением (после повторной проверки): promote того же SHA блокируется в окне, после release sweep удаляет, promote re-sealит → ready с объектом; (3) параллельные promote разных SHA + GC — без deadlock, оба ready с файлами, посторонний старый объект собран.
+- Документация: STORAGE §7 (фактический протокол, порядок блокировок, per-candidate транзакции, защищённое окно orphan-cleanup), TESTING §2.3 (счётчики).
+
+### Verified (фактически выполнено локально 2026-12-23)
+- backend: pytest 141/141 ✓, ruff ✓, format ✓ (119 файлов), mypy strict ✓ (65 файлов).
+- DB (реальный PG17): `make test-db` 86/86 ✓ (+3 новых); целевые concurrency/integrity/recovery наборы ×5 — 15/15 каждый ✓.
+- FS: `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓ (1 GiB, плоский RSS).
+- Coverage (combine host+container): storage **90%** (gate ≥85) ✓; backend **90%** (gate ≥80) ✓.
+- frontend: eslint ✓, tsc ✓, vitest 9/9 ✓, build ✓; infra: 45/45 ✓; gitleaks: no leaks ✓.
+
 ## [0.3.3] - 2026-12-23
 
 ### Fixed — ЭТАП 3: блокирующие замечания независимого аудита Storage Manager (ветка `fix/stage-3-ci`, PR #3)

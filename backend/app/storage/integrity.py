@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.storage import refs
+from app.storage import locking, refs
 from app.storage.hashing import stream_sha256_file
 from app.storage.models import Object
 from app.storage.objects import ObjectStore
@@ -82,16 +82,22 @@ def integrity_sweep(
         if fix_safe_orphans:
             mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
             if mtime < cutoff:
-                # Re-check under the current snapshot: a row may have been
-                # committed after the sha set was loaded (in-flight promote).
+                # Same per-SHA advisory lock as promote/GC (locking.py): it
+                # covers the WHOLE check->remove interval and works while no
+                # objects row exists yet. A promote of this SHA either commits
+                # its row before we acquire the lock (re-check sees it) or
+                # waits and re-seals the file afterwards under its own lock.
+                locking.lock_sha(session, sha)
                 row_present = session.execute(
                     select(Object.id).where(Object.sha256 == sha).limit(1)
                 ).first()
-                if row_present is not None:
-                    continue
-                try:
-                    store.remove(sha)
-                    report.orphans_removed += 1
-                except Exception as exc:
-                    report.errors.append(f"orphan_remove_failed:{sha[:12]}:{type(exc).__name__}")
+                if row_present is None:
+                    try:
+                        store.remove(sha)
+                        report.orphans_removed += 1
+                    except Exception as exc:
+                        report.errors.append(
+                            f"orphan_remove_failed:{sha[:12]}:{type(exc).__name__}"
+                        )
+                session.commit()  # releases the advisory lock per orphan
     return report

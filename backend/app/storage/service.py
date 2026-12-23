@@ -29,7 +29,7 @@ from app.audit import recorder
 from app.core.settings_repo import get_setting
 from app.events import outbox
 from app.files.models import File, UploadSession
-from app.storage import cleanup, gc, integrity, refs, trash
+from app.storage import cleanup, gc, integrity, locking, refs, trash
 from app.storage.errors import (
     InvalidPath,
     ObjectNotFound,
@@ -305,12 +305,16 @@ class StorageManager:
     ) -> Object:
         from app.storage.paths import object_relpath
 
+        # Per-SHA advisory lock FIRST (global order: advisory -> row -> flock,
+        # see app/storage/locking.py). Shared with GC and orphan cleanup; it
+        # also covers the case where no objects row exists yet.
+        locking.lock_sha(session, sha)
         # Lock-or-insert upsert: DO UPDATE takes the row lock on an existing
         # row (a no-op write), serializing with GC's FOR UPDATE on the same
         # SHA. If GC holds the lock and deletes+commits, the conflict vanishes
         # and this becomes a plain INSERT. Either way we hold the row lock
         # before touching the filesystem, so GC can never unlink a file we
-        # are about to reference (GC unlinks under the same lock, pre-commit).
+        # are about to reference (GC unlinks under the same locks, pre-commit).
         session.execute(
             pg_insert(Object)
             .values(sha256=sha, size=size, storage_path=object_relpath(sha), ref_count=0)

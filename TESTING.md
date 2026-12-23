@@ -57,7 +57,7 @@ CI job `database` выполняет `make test-db` на ubuntu-runner (Docker �
 | Команда | Что выполняет |
 |---------|---------------|
 | `make test` | unit backend (135 тестов: +61 storage — hashing/sanitize имён, streaming/objects/seal, scan-сигнатуры/структурные проверки/clamd-фейк, workdir/preview, service-обёртки) + frontend vitest (9) |
-| `make test-db` | self-contained прогон на реальном PG17: test-стек → db-roles → migrate → `tests/db` внутри api-контейнера (75 тестов: +29 storage — promote/дедуп/lifecycle, GC grace, integrity, trash retention, сироты, preview, large streaming) → down -v; собирает покрытие контейнера (`.coverage.container`) |
+| `make test-db` | self-contained прогон на реальном PG17: поднимаются **только postgres/redis/api** (Caddy DB-тестам не нужен; host-порты 80/443 не публикуются — на GitHub runner они заняты) → db-roles → migrate → `tests/db` внутри api-контейнера (75 тестов: +29 storage — promote/дедуп/lifecycle, GC grace, integrity, trash retention, сироты, preview, large streaming) → down -v; собирает покрытие контейнера (`.coverage.container`). Полный test-profile с Caddy проверяет локальный infra-smoke (`make test-infra`) |
 | `make test-fs` | host FS-интеграция `tests/fs` (7: rename/EXDEV/права/recovery/symlinks) |
 | `make test-storage-large` | 1 GiB streaming/RAM-тест (плоский RSS, disk-backed `/var/tmp`) |
 | `make coverage-gate` | combine host unit + container DB (`.coveragerc` paths); gates: storage ≥85% (факт 89%), backend суммарно ≥80% (факт 90%) |

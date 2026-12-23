@@ -82,7 +82,10 @@ test-db: ## DB integration/migration/constraint/role/storage tests on real PG17 
 	@bash deploy/scripts/secrets-init.sh
 	@bash deploy/scripts/prepare-storage.sh --root /tmp/dp-test-storage --no-user --uid $$(id -u) --gid $$(id -g)
 	@bash deploy/scripts/prepare-storage.sh --root /var/tmp/dp-large-storage --no-user --uid $$(id -u) --gid $$(id -g)
-	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) up -d --build
+	@# DB tests need only postgres/redis/api: skip caddy so the run never binds
+	@# host 80/443 (occupied on GitHub runners). Full test profile incl. caddy
+	@# is exercised by the local infra smoke test (make test-infra).
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) up -d --build postgres redis api
 	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) bash deploy/scripts/db-roles.sh $(COMPOSE_TEST)
 	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) run --rm api python -m app.cli migrate
 	@rc=0; DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TEST) exec -T \

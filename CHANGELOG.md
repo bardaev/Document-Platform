@@ -12,6 +12,13 @@
 ### Planned
 - Этапы 4–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.3.2] - 2026-12-23
+
+### Fixed — ЭТАП 3: Database job CI, конфликт host-портов (ветка `fix/stage-3-ci`, PR #3)
+- **Причина:** `make test-db` поднимал весь test-profile, включая Caddy с публикацией host-портов 80/443; на GitHub runner порт 443 занят → `failed to bind host port 0.0.0.0:443/tcp: address already in use` (CI run 51403035156).
+- **Решение:** DB-интеграционным тестам Caddy не нужен — `make test-db` поднимает только `postgres redis api` (явные сервисы в `up -d --build`); host-порты 80/443 в этом прогоне не публикуются. Compose-файлы, dev/prod-конфигурация и пороги coverage не изменены; PDF-тест и coverage-gate (фиксы [0.3.1]) не затронуты. Полный test-profile с Caddy (SPA 80/443, изоляция портов, publishers только caddy) по-прежнему проверяет локальный infra-smoke `make test-infra` — проверки безопасности не ослаблены.
+- Документация: TESTING §2.3 (состав test-db), DEPLOYMENT §11 (test-profile).
+
 ## [0.3.1] - 2026-12-23
 
 ### Fixed — ЭТАП 3: ошибки GitHub Actions CI (ветка `fix/stage-3-ci`)

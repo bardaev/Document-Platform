@@ -97,11 +97,18 @@ test-fs: ## Filesystem integration tests (host: rename/EXDEV/modes/recovery/syml
 test-storage-large: ## 1 GiB streaming/RAM test (host FS layer, disk-backed /var/tmp)
 	$(PYTEST) tests/fs -q -m large
 
+# coverage-gate tools: project venv locally; CI installs deps with system pip
+# (no backend/.venv on the runner) — fall back to tools on PATH.
+COV_PYTEST := $(if $(wildcard $(VENV)/bin/pytest),../$(VENV)/bin/pytest,pytest)
+COVERAGE := $(if $(wildcard $(VENV)/bin/coverage),$(VENV)/bin/coverage,coverage)
+
 coverage-gate: ## Coverage gates (TESTING.md §3): host unit + container DB data combined
-	cd backend && COVERAGE_FILE=../.coverage.host ../$(PYTEST) -q --cov=app --cov-report=
-	$(VENV)/bin/coverage combine --keep .coverage.host .coverage.container
-	$(VENV)/bin/coverage report --include='backend/app/storage/*' --fail-under=85
-	$(VENV)/bin/coverage report --include='backend/app/*' --fail-under=80
+	cd backend && COVERAGE_FILE=../.coverage.host $(COV_PYTEST) -q --cov=app --cov-report=
+	$(COVERAGE) combine --keep .coverage.host .coverage.container
+	@# report implicitly re-combines .coverage.* parallel files; --keep-combined
+	@# preserves the host/container inputs so the gate is re-runnable.
+	$(COVERAGE) report --keep-combined --include='backend/app/storage/*' --fail-under=85
+	$(COVERAGE) report --keep-combined --include='backend/app/*' --fail-under=80
 
 frontend-build: ## Build frontend production bundle (frontend/dist)
 	cd frontend && npm run build

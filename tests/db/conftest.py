@@ -13,6 +13,11 @@ from pathlib import Path
 import psycopg
 import pytest
 
+# Register ALL tables in the shared metadata regardless of which test files
+# run: FK resolution (e.g. files.owner_id -> users.id) must not depend on
+# some other test module having imported the missing model first.
+import app.models  # noqa: F401
+
 DB_HOST = os.environ.get("DP_DB_HOST", "postgres")
 DB_PORT = int(os.environ.get("DP_DB_PORT", "5432"))
 DB_NAME = os.environ.get("DP_DB_NAME", "document_platform_test")

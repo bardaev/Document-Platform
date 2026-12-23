@@ -4,6 +4,11 @@ Streaming SHA256 per object; verified_at is set ONLY after a successful check.
 Discrepancies in user data are reported, never auto-deleted. The only safe
 auto-fix: orphan object files (content-addressed path, no DB row) older than
 the GC grace period — proven unused by age + absence of any row.
+
+`sample` limits ONLY the integrity verification pass. Orphan detection always
+uses the FULL set of DB sha256 values: an object absent from a sample is NOT
+an orphan. Before removal the absence of a row is re-checked (a promote may
+have committed a referencing row while the sweep was running).
 """
 
 from __future__ import annotations
@@ -35,13 +40,13 @@ def integrity_sweep(
 ) -> IntegrityReport:
     report = IntegrityReport()
     current = now or datetime.now(UTC)
+    # Orphan safety: the complete sha set, independent of any sampling.
+    all_shas: set[str] = set(session.execute(select(Object.sha256)).scalars().all())
     stmt = select(Object)
     if sample is not None:
         stmt = stmt.limit(sample)
     rows = session.execute(stmt).scalars().all()
-    known_shas: set[str] = set()
     for obj in rows:
-        known_shas.add(obj.sha256)
         report.checked += 1
         if obj.storage_path != object_relpath(obj.sha256):
             report.bad_paths.append(obj.sha256)
@@ -71,12 +76,19 @@ def integrity_sweep(
     cutoff = current - timedelta(days=grace_days)
     for path in store.walk_object_files():
         sha = path.name
-        if not _SHA_RE.match(sha) or sha in known_shas:
+        if not _SHA_RE.match(sha) or sha in all_shas:
             continue
         report.orphan_files.append(sha)
         if fix_safe_orphans:
             mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
             if mtime < cutoff:
+                # Re-check under the current snapshot: a row may have been
+                # committed after the sha set was loaded (in-flight promote).
+                row_present = session.execute(
+                    select(Object.id).where(Object.sha256 == sha).limit(1)
+                ).first()
+                if row_present is not None:
+                    continue
                 try:
                     store.remove(sha)
                     report.orphans_removed += 1

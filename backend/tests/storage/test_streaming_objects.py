@@ -155,3 +155,57 @@ def test_concurrent_seal_same_sha_single_copy(store: ObjectStore, tmp_path: Path
 def test_open_range_missing_object(store: ObjectStore) -> None:
     with pytest.raises(ObjectNotFound):
         list(store.open_range("f" * 64))
+
+
+def test_seal_rejects_source_wrong_sha_same_size(store: ObjectStore, tmp_path: Path) -> None:
+    payload = b"correct content" * 100
+    original = tmp_path / "orig.bin"
+    original.write_bytes(payload)
+    sha, size = stream_sha256_file(original)
+    evil = tmp_path / "evil.bin"
+    evil.write_bytes(b"X" * size)  # same size, different bytes
+    with pytest.raises(ObjectCorrupted):
+        store.seal_from(evil, sha, size)
+    assert not store.exists(sha)  # nothing placed
+    assert evil.is_file()  # rejected source not consumed
+
+
+def test_seal_dedup_rejects_corrupted_existing_same_size(
+    store: ObjectStore, tmp_path: Path
+) -> None:
+    payload = b"dedup content" * 100
+    source = tmp_path / "src.bin"
+    source.write_bytes(payload)
+    sha, size = stream_sha256_file(source)
+    sealed = store.seal_from(source, sha, size)
+    sealed.chmod(0o644)
+    sealed.write_bytes(b"Y" * size)  # corruption keeps the size
+    sealed.chmod(0o444)
+    second = tmp_path / "src2.bin"
+    second.write_bytes(payload)
+    with pytest.raises(ObjectCorrupted):
+        store.seal_from(second, sha, size)
+    assert sealed.read_bytes() == b"Y" * size  # never overwritten
+    assert second.is_file()  # dedup did not consume the source
+
+
+def test_seal_verification_streams_large_source(store: ObjectStore, tmp_path: Path) -> None:
+    from app.storage.hashing import CHUNK_SIZE
+
+    size = CHUNK_SIZE + 4096  # forces multi-chunk hashing
+    source = tmp_path / "large.bin"
+    block = bytes(range(256)) * (CHUNK_SIZE // 256)
+    with open(source, "wb") as out:
+        written = 0
+        while written < size:
+            piece = block[: min(CHUNK_SIZE, size - written)]
+            out.write(piece)
+            written += len(piece)
+    sha, actual_size = stream_sha256_file(source)
+    assert actual_size == size
+    with pytest.raises(ObjectCorrupted):
+        store.seal_from(source, "0" * 64, size)
+    assert not store.exists("0" * 64)
+    sealed = store.seal_from(source, sha, size)
+    assert sealed.is_file()
+    assert store.verify(sha, size) == (sha, size)

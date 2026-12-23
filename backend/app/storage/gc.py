@@ -1,11 +1,24 @@
 """Garbage Collector: mark-and-sweep with grace period (STORAGE.md §7).
 
 Sweep candidates: ref_count=0 AND created_at older than grace (7 days).
-Row locks (FOR UPDATE SKIP LOCKED) serialize against incref/decref: a new
-reference committed before our lock is seen as live and the object is kept.
-Deletion order: DB row first (committed), then physical file — a crash in
-between leaves a harmless orphan file picked up by the integrity sweep.
-Objects with live references are NEVER removed.
+
+GC/promote synchronization protocol (single lock order, per SHA):
+  1. Lock the candidate row (FOR UPDATE SKIP LOCKED) — never blocks promotes
+     of other SHAs; a row locked by an in-flight promote is skipped.
+  2. Re-verify eligibility UNDER the lock (ref_count, live references, age).
+  3. Remove the physical file WHILE STILL HOLDING the row lock, BEFORE the
+     commit. Promote of the same SHA serializes on the same row lock (its
+     lock-or-insert upsert waits here) and afterwards re-checks existence
+     under the lock, re-sealing from its own source when the file is gone.
+  4. Delete the row + outbox/audit and commit.
+
+Crash semantics: a crash between unlink and commit rolls the transaction
+back — the row survives with ref_count=0 (no ready file can reference it),
+the missing file is reported by the integrity sweep, and any new promote of
+the same SHA re-seals it under the row lock. A crash after commit leaves
+neither row nor file; promote creates a fresh object. No interleaving leaves
+a ready file pointing at a missing object. Objects with live references are
+NEVER removed.
 """
 
 from __future__ import annotations
@@ -42,13 +55,23 @@ def gc_collect(
         stmt = stmt.limit(limit)
     candidates = session.execute(stmt).scalars().all()
     for obj in candidates:
+        # Eligibility re-check under the row lock: a reference or age change
+        # committed before we acquired the lock must keep the object alive.
         live = refs.live_reference_count(session, obj.id)
-        if live > 0:
+        if obj.ref_count != 0 or live > 0 or obj.created_at >= cutoff:
             report.skipped_live += 1
-            report.errors.append(f"refcount_drift:{obj.sha256[:12]}:live={live}")
+            if obj.ref_count != 0 or live > 0:
+                report.errors.append(f"refcount_drift:{obj.sha256[:12]}:live={live}")
             session.rollback()
             continue
         sha, size = obj.sha256, obj.size
+        # Physical removal under the row lock, before commit (see module doc).
+        try:
+            store.remove(sha)
+        except Exception as exc:
+            report.errors.append(f"fs_remove_failed:{sha[:12]}:{type(exc).__name__}")
+            session.rollback()
+            continue
         session.delete(obj)
         outbox.emit(
             session,
@@ -64,10 +87,6 @@ def gc_collect(
             payload={"sha256": sha, "size": size},
         )
         session.commit()
-        try:
-            store.remove(sha)
-        except Exception as exc:  # orphan file is safe; next sweep handles it
-            report.errors.append(f"fs_remove_failed:{sha[:12]}:{type(exc).__name__}")
         report.objects_removed += 1
         report.bytes_reclaimed += size
     session.commit()

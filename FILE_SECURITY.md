@@ -74,6 +74,7 @@ tus finish → SHA256 (stream) → quarantine → scan job (maintenance)
 ## 6. ClamAV (целевой компонент, required fail-closed, D-017)
 
 - Контейнер `clamav` включён в целевую конфигурацию (compose default), clamd TCP 3310 только внутренняя сеть; freshclam обновление баз по расписанию; health-check clamd.
+- **Этап 3 (реализовано):** INSTREAM-клиент (`app/storage/scan/clamav.py`, потоково чанками, таймаут 120 с) и семантика режимов; подключение `DP_CLAMAV_HOST`/`DP_CLAMAV_PORT` (default 3310). Host не задан → сканер недоступен; в `on`/`required` это fail-closed (файл остаётся quarantined, никогда не ready). Контейнер `clamav`/freshclam приходят с security-контуром этапа 20f; структурные проверки (§4) выполняются всегда, независимо от режима ClamAV.
 - Сканирование: `INSTREAM` потоково чанками (без загрузки файла в RAM), таймаут 120 с, размер ≤ cap.
 - **Режимы (`security.clamav.mode`)**:
   - `required` (**целевой/production default**): ClamAV обязателен. Файл остаётся в quarantine до завершения обязательных проверок; успешное сканирование разрешает дальнейшую обработку; обнаружение угрозы → quarantine + событие. Недоступность clamd → admission отклоняет новые загрузки (503), уже загруженные файлы остаются quarantined; конвертация/скачивание запрещены до успешного сканирования.

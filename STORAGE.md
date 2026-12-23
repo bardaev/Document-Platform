@@ -122,3 +122,17 @@ GC (maintenance-задача, ежедневно + по запросу):
 5. Метаданные меняются только транзакционно с событиями (outbox).
 6. Удаление — только явное/retention, с аудитом; GC не трогает объекты с ref_count>0.
 7. Sandbox плагина не имеет доступа к objects/quarantine/backups — только свой workdir.
+
+## 11. Статус реализации (этап 3, 2026-12-23)
+
+Реализовано в `backend/app/storage/` (публичный интерфейс — `service.py`, `StorageManager`):
+
+- Объекты: контент-адресуемость SHA256 (потоково, чанки 8 MiB), дедуп, транзакционный `ref_count`, seal 0444/0555; неизменяемость результатов.
+- Promote staging→quarantine→objects с crash-safety (hardlink+rename, источник живёт до коммита; восстановление `complete_promote`); идемпотентность по upload_session; сверка declared/actual size (допуск 1%).
+- Структурный scan (`scan/`: сигнатуры, PDF/ZIP/XML/OLE/image-проверки, zip-бомбы, активный контент) + ClamAV INSTREAM-клиент с режимами off/on/required (fail-closed; контейнер clamd — этап 20f, FILE_SECURITY §6).
+- Workdir задач, trash/restore/purge + retention, GC mark-and-sweep (grace из settings), integrity sweep FS↔БД, очистка сирот staging/work, превью/thumbnails (MuPDF→libvips) в `metadata/`.
+- Все мутации — транзакционно с outbox-событиями (`events/outbox.py`, D-002; relay — этап 7) и аудитом (`audit/recorder.py`); runtime-настройки читаются из PG (`core/settings_repo.py`).
+
+Операционные команды (до появления планировщика maintenance-задач, этап 6+): `python -m app.cli storage-gc | storage-integrity [--sample N] [--fix-safe-orphans] | storage-cleanup | storage-preview --sha … --format … [--thumbnail]`. Сервисные операции выполняются в API-процессе/CLI синхронно; образ API содержит запинненные qpdf/mupdf-tools/libvips-tools (D-043).
+
+Покрытие storage — 89% (gate ≥85%, host unit + реальный PG17 combine); тесты: `make test`, `make test-db`, `make test-fs`, `make test-storage-large` (1 GiB, плоский RSS), `make coverage-gate`.

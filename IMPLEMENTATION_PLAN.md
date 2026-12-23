@@ -60,6 +60,8 @@ graph LR
 
 ## Этап 3 — Storage Manager
 
+**Статус: реализован 2026-12-23 (ветка `stage/3-storage`); ожидает независимой проверки.** Не COMPLETE до независимой приёмки. Реализовано: контент-адресуемые objects (SHA256 потоково, дедуп, транзакционный ref_count, seal 0444/0555); crash-safe promote staging→quarantine→objects (+восстановление, идемпотентность по upload_session); структурный scan (сигнатуры/PDF/ZIP/XML/OLE/image, zip-бомбы, активный контент) + ClamAV INSTREAM-клиент с fail-closed режимами (контейнер clamd — этап 20f); workdir задач; trash/restore/purge + retention; GC mark-and-sweep (grace 7 дней из settings); integrity sweep FS↔БД; очистка сирот staging/work; превью/thumbnails MuPDF→libvips; outbox-события в одной транзакции с мутациями (D-002, relay — этап 7) + аудит; CLI storage-gc/integrity/cleanup/preview; coverage-gates (storage 89% ≥85%, backend 90% ≥80%). Операционные default'ы — D-043. Отчёт — CHANGELOG [0.3.0].
+
 - **Цель:** контент-адресуемое хранилище и жизненный цикл байтов.
 - **Задачи:** objects (SHA256, дедуп, ref_count, seal 0444); потоковая запись/чтение (чанки 8 MiB); promote staging→quarantine→objects; workdir задач; trash/retention-логика; GC mark-and-sweep (grace 7 дней); integrity sweep (FS↔БД); базовая структурная проверка файла (scan job, maintenance) до ready; генерация превью/thumbnails (MuPDF/libvips) в metadata/; очистка сирот staging/work.
 - **Зависимости:** этап 2.

@@ -52,6 +52,18 @@ Smoke/worker-тесты требуют Docker и предварительног�
 
 CI job `database` выполняет `make test-db` на ubuntu-runner (Docker доступен); lint покрывает `migrations/` и `tests/db`.
 
+### 2.3 Фактические команды этапа 3 (реализовано 2026-12-23)
+
+| Команда | Что выполняет |
+|---------|---------------|
+| `make test` | unit backend (135 тестов: +61 storage — hashing/sanitize имён, streaming/objects/seal, scan-сигнатуры/структурные проверки/clamd-фейк, workdir/preview, service-обёртки) + frontend vitest (9) |
+| `make test-db` | self-contained прогон на реальном PG17: test-стек → db-roles → migrate → `tests/db` внутри api-контейнера (75 тестов: +29 storage — promote/дедуп/lifecycle, GC grace, integrity, trash retention, сироты, preview, large streaming) → down -v; собирает покрытие контейнера (`.coverage.container`) |
+| `make test-fs` | host FS-интеграция `tests/fs` (7: rename/EXDEV/права/recovery/symlinks) |
+| `make test-storage-large` | 1 GiB streaming/RAM-тест (плоский RSS, disk-backed `/var/tmp`) |
+| `make coverage-gate` | combine host unit + container DB (`.coveragerc` paths); gates: storage ≥85% (факт 89%), backend суммарно ≥80% (факт 90%) |
+
+CI: job `backend` дополнительно гоняет `tests/fs` (включая 1 GiB); job `database` — `make test-db` + `make coverage-gate`; lint покрывает `tests/fs`.
+
 ## 3. Unit-тесты (правила)
 
 - Каждый модуль: публичный интерфейс покрыт; внешние зависимости — моки/фейки (FS — tmp_path, БД — in-memory fake или test-PG для репозиториев).

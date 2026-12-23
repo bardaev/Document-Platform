@@ -10,8 +10,33 @@
 ## [Unreleased]
 
 ### Planned
-- Этап 3: Storage Manager — после независимой приёмки этапа 2.
 - Этапы 4–22: см. IMPLEMENTATION_PLAN.md.
+
+## [0.3.0] - 2026-12-23
+
+### Added — ЭТАП 3: Storage Manager (ветка `stage/3-storage`, подготовлен к независимой проверке)
+- **Контент-адресуемое хранилище** (`backend/app/storage/`): objects SHA256 (потоковое хеширование, чанки 8 MiB), дедупликация, транзакционный `ref_count` (incref/decref под блокировкой строки), seal 0444/0555; результаты — новые объекты, исходники неизменяемы (STORAGE.md §10). Потоковая запись/чтение, Range-выдача (`open_range`), verify, atomic write + EXDEV-fallback копированием с верификацией.
+- **Promote staging→quarantine→objects** с crash-safety: hardlink в quarantine → rename в objects; staging-источник живёт до коммита транзакции; повторный seal под блокировкой строки objects закрывает гонки GC; восстановление `complete_promote`; идемпотентность по `upload_session_id`; сверка declared/actual size (допуск 1%); sanitize имён; источник только из staging/work, без symlink.
+- **Структурный scan** (`storage/scan/`): сигнатуры форматов (включая executable/ELF/MZ), PDF (qpdf-проверки, JS/embedded/launch, сложность), ZIP (бомбы, path traversal, ODF/EPUB/OOXML-подтипы), XML/SVG (defusedxml, XXE/billion-laughs, скрипты/внешние ссылки), OLE (макросы), image-проверки; вердикты clean/warn/block + flags в `scan_report`. **ClamAV INSTREAM-клиент** (реальный протокол, потоково, таймаут 120 с) и режимы off/on/required: недоступность/ошибка сканера в on/required → fail-closed (quarantined, никогда не ready); контейнер clamd — этап 20f (D-043, FILE_SECURITY §6).
+- **Жизненный цикл и maintenance**: workdir задач (allocate/cleanup); trash/restore/purge с аудитом; retention корзины из settings; GC mark-and-sweep (grace 7 дней, ref_count>0 не трогается); integrity sweep FS↔БД (sample, безопасные сироты); очистка expired staging и orphan workdirs; превью/thumbnails (MuPDF render → libvips, 320px) в `metadata/` с блокировками.
+- **Транзакционность (D-002)**: мутации + outbox-события (`file.scan`, `file.ready`, `file.quarantined`, `file.scan_failed`) в одной транзакции PostgreSQL (`events/outbox.py`; relay/потребители — этап 7); append-only аудит (`audit/recorder.py`); runtime-настройки из PG (`core/settings_repo.py`, read-only).
+- **CLI**: `storage-gc`, `storage-integrity [--sample N] [--fix-safe-orphans]`, `storage-cleanup`, `storage-preview --sha … --format … [--thumbnail]` (JSON-отчёты; ненулевой exit при ошибках).
+- **Конфигурация/образ**: `DP_CLAMAV_HOST`/`DP_CLAMAV_PORT` (host не задан → сканер недоступен, fail-closed); образ API — запинненные qpdf/mupdf-tools/libvips-tools (проектный toolset Worker; сервисные операции в API/CLI до этапа 6, D-043); compose test-profile — rw-монтирование storage для тестов записи + disk-backed `/var/tmp/dp-large-storage` для 1 GiB-теста.
+- **Coverage-gates (TESTING §3)**: `.coveragerc` (paths host↔container), `make coverage-gate` (combine host unit + контейнерные DB-тесты; storage ≥85%, backend ≥80%); CI job database выполняет gate; job backend гоняет `tests/fs`; lint покрывает `tests/fs`.
+- **Тесты**: +61 unit backend (hashing/sanitize, streaming/objects/seal, scan-сигнатуры/структурные/clamd-фейк, workdir/preview, service); +29 `tests/db` на реальном PG17 (promote/дедуп/lifecycle, GC grace, integrity, trash retention, сироты, preview, large streaming); `tests/fs` (7 host FS: rename/EXDEV/права/recovery/symlinks + 1 GiB streaming/RAM с плоским RSS). Зависимости: defusedxml 0.7.1, olefile 0.47 (+types), pytest-cov 7.1.0 — точные пины + lock.
+- **Исправлено при доводке**: гонка тестового фейка `_FakeClamd` (recv(64) мог захватить байты чанка, склеенные с командой на loopback → ложный error/таймаут) — точное чтение полей протокола; форматирование `tests/db/conftest.py`.
+
+### Verified (фактически выполнено локально 2026-12-23)
+- backend: ruff ✓, ruff format ✓, mypy strict ✓ (64 файла), pytest 135/135 ✓; frontend: eslint ✓, tsc ✓, vitest 9/9 ✓, build ✓; infra: 45/45 ✓.
+- DB (реальный PG17, compose test-profile): `make test-db` 75/75 ✓ (включая storage promote/дедуп/GC/integrity/trash/cleanup/preview/large).
+- FS: `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓ (1 GiB hash/seal/read/verify, рост RSS <256 MiB, пик <450 MiB).
+- Coverage (combine host+container): storage **89%** (gate ≥85) ✓; backend суммарно **90%** (gate ≥80) ✓.
+- gitleaks (пиннингованный образ): no leaks ✓.
+
+### Notes
+- Этап 4 не начат. tus/auth API/JWT/Celery/Job Manager/WS/плагины/конвертация/retention-планировщик не реализованы и не имитируются; scan на этапах 3–4 структурный, полный ClamAV required fail-closed с контейнером — этап 20f (зафиксировано в плане).
+- Операционные default'ы этапа 3 (операции в API/CLI до этапа 6, toolset образа API, coverage combine) — D-043 (обратимо, перенос в Worker/sandbox — штатная эволюция этапа 6).
+- CI на GitHub с хоста не верифицируется (rate-limit/неаутентифицированный gh); все проверки CI выполнены локально. PR создаётся пользователем вручную.
 
 ## [0.2.1] - 2026-12-21
 

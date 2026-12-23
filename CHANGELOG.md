@@ -12,6 +12,19 @@
 ### Planned
 - Этапы 4–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.3.1] - 2026-12-23
+
+### Fixed — ЭТАП 3: ошибки GitHub Actions CI (ветка `fix/stage-3-ci`)
+- **`test_pdf_oversized_json_branch` (backend job):** тест вызывал настоящий `check_pdf()` и зависел от наличия qpdf на хосте; на GitHub runner qpdf отсутствует → `ToolUnavailable` вместо проверяемой ветки. Тест изолирован от внешней утилиты: `monkeypatch` подменяет `shutil.which` и `subprocess.Popen` фейком, stdout превышает уменьшенный `MAX_JSON_BYTES` — проверяется именно ветка `pdf_too_complex`. Fail-closed поведение production-кода (`qpdf обязателен, иначе ToolUnavailable`) не изменено; тест проходит и при отсутствии qpdf в PATH.
+- **`make coverage-gate` (database job):** Makefile предполагал `backend/.venv`, а CI ставит зависимости системным pip → `../backend/.venv/bin/pytest: No such file or directory`. Инструменты gate выбираются по наличию venv: локально `backend/.venv/bin/{pytest,coverage}`, в CI — `pytest`/`coverage` из PATH. Объединение host unit + container DB coverage и пороги сохранены (storage ≥85%, backend ≥80%; фактически 89%/90%).
+- **Идемпотентность coverage-gate:** `coverage report` неявно выполняет повторный combine parallel-файлов `.coverage.*` и без `--keep-combined` удалял входные `.coverage.host`/`.coverage.container` → повторный прогон падал («non-existent path»). В report добавлен `--keep-combined`; gate перезапускаем в обоих режимах, входные данные сохраняются.
+
+### Verified (фактически выполнено локально 2026-12-23)
+- backend: pytest 135/135 ✓ (включая исправленный тест; он же ✓ с пустым PATH без qpdf), ruff ✓, format ✓, mypy strict ✓ (64 файла).
+- frontend: eslint ✓, tsc ✓, vitest 9/9 ✓, production build ✓; infra: 45/45 ✓.
+- `make test-db` (реальный PG17): 75/75 ✓; `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓ (1 GiB, плоский RSS).
+- `make coverage-gate`: venv-режим ×2 ✓ и CI-режим (системные инструменты в PATH, venv отсутствует) ×2 ✓ — storage 89% (≥85), backend 90% (≥80); gitleaks: no leaks ✓.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added — ЭТАП 3: Storage Manager (ветка `stage/3-storage`, подготовлен к независимой проверке)

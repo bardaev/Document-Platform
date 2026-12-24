@@ -52,7 +52,7 @@
 - Claims: `sub`, `role`, `iat`, `exp` (15 мин), `jti`, `typ=access`, `kid` (версия ключа).
 - Хранение на клиенте: **только в памяти** (не localStorage/sessionStorage) — снижение риска XSS-кражи; после перезагрузки страницы — refresh-flow.
 - Ротация секрета: два активных kid (grace 15 мин), процедура в DEPLOYMENT.md; все access истекают естественно.
-- Проверка на каждом запросе: подпись, exp, typ, активность пользователя (`is_active`), блокировка (`locked_until`).
+- Проверка на каждом запросе: подпись, exp, typ, активность пользователя (`is_active`), блокировка (`locked_until`). **D-044:** claim `role` обязателен (только `admin`/`user`) и должен совпадать с текущей ролью пользователя в БД — токен без role или с несовпадающей/устаревшей ролью отклоняется (БД — источник истины).
 - **Этап 4 (D-044, minimal auth загрузок):** реализована верификация Bearer JWT (HS256, claims выше) и ApiKey `dpk_` (SHA256-lookup, scope `files:write`/`files:read`, expires/revoked) в `app/auth/service.py`; выпуск токенов до этапа 5 — временный CLI `mint-access-token` (admin-инструмент, токен не логируется). Login/registration/refresh/rotation — этап 5, не реализованы и не имитируются. Отсутствующие секреты → fail-closed 503, анонимные загрузки невозможны.
 
 ## 6. Refresh Token Rotation

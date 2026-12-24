@@ -203,6 +203,49 @@ def test_internal_token_comparison() -> None:
     assert not verify_internal_token("", "tok-123")
 
 
+def _raw_token(user: User, *, role: str | None = "user", **overrides: object) -> str:
+    now = datetime.now(UTC)
+    claims: dict[str, object] = {
+        "sub": str(user.id),
+        "typ": "access",
+        "iat": int(now.timestamp()),
+        "exp": int(now.timestamp()) + 900,
+    }
+    if role is not None:
+        claims["role"] = role
+    claims.update(overrides)
+    return jwt.encode(claims, SECRET, algorithm="HS256")
+
+
+def test_jwt_missing_role_claim_rejected() -> None:
+    user = _user()
+    token = _raw_token(user, role=None)
+    with pytest.raises(AuthError):
+        authenticate(_StubSession(user=user), f"Bearer {token}", jwt_secret=SECRET)  # type: ignore[arg-type]
+
+
+def test_jwt_role_mismatch_with_current_user_role_rejected() -> None:
+    user = _user(role="user")  # DB role is 'user'
+    token = _raw_token(user, role="admin")  # stale/forged elevated claim
+    with pytest.raises(AuthError):
+        authenticate(_StubSession(user=user), f"Bearer {token}", jwt_secret=SECRET)  # type: ignore[arg-type]
+
+
+def test_jwt_unknown_role_value_rejected() -> None:
+    user = _user(role="user")
+    token = _raw_token(user, role="superuser")
+    with pytest.raises(AuthError):
+        authenticate(_StubSession(user=user), f"Bearer {token}", jwt_secret=SECRET)  # type: ignore[arg-type]
+
+
+def test_jwt_matching_role_accepted_for_both_roles() -> None:
+    for role in ("user", "admin"):
+        user = _user(role=role)
+        token = _raw_token(user, role=role)
+        principal = authenticate(_StubSession(user=user), f"Bearer {token}", jwt_secret=SECRET)  # type: ignore[arg-type]
+        assert principal.role == role
+
+
 def test_load_jwt_secret_validation(tmp_path: Path) -> None:
     with pytest.raises(SecretError):
         load_jwt_secret(None)

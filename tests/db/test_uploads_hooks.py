@@ -93,7 +93,11 @@ def _hook(
 
 
 def _client(app: object) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")  # type: ignore[arg-type]
+    # raise_app_exceptions=False: the ASGI error handler already produced the
+    # 500 envelope (what a real HTTP client would see); re-raising would only
+    # hide that response from the test.
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)  # type: ignore[arg-type]
+    return httpx.AsyncClient(transport=transport, base_url="http://test")
 
 
 async def _call(client: httpx.AsyncClient, body: dict, token: str) -> httpx.Response:
@@ -673,3 +677,291 @@ def test_expired_session_cleanup_and_status_check_constraint(
             "VALUES (%s, %s, 'x', 'bogus', now())",
             (str(uuid.uuid4()), user_id),
         )
+
+
+def _set_quota(rw: psycopg.Connection, quota: int) -> None:
+    rw.execute(
+        "INSERT INTO settings (key, value) VALUES ('quota.user_bytes', %s::jsonb) "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        (str(quota),),
+    )
+
+
+def test_quota_pre_create_atomic_under_concurrency(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+) -> None:
+    """Concurrent pre-create cannot over-admit against the same snapshot."""
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    _set_quota(rw, 1000)
+    workers = 6
+    barrier = threading.Barrier(workers, timeout=30)
+    lock = threading.Lock()
+    admitted: list[str] = []
+    rejected: list[int] = []
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        async def call() -> httpx.Response:
+            async with _client(app) as client:
+                barrier.wait()
+                return await _call(client, _hook("pre-create", size=500, auth=auth), token)
+
+        try:
+            resp = asyncio.run(call())
+        except Exception as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+            return
+        data = resp.json()
+        with lock:
+            if data.get("RejectUpload"):
+                rejected.append(int(data["HTTPResponse"]["StatusCode"]))
+            else:
+                admitted.append(str(data["ChangeFileInfo"]["ID"]))
+
+    threads = [threading.Thread(target=worker) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not errors, errors
+    assert len(admitted) == 2, f"exactly 2 sessions fit the quota, admitted={admitted}"
+    assert sorted(rejected) == [429] * (workers - 2)
+    reserved = rw.execute(
+        "SELECT coalesce(sum(declared_size), 0) FROM upload_sessions WHERE status = 'active'"
+    ).fetchone()[0]
+    assert reserved == 1000  # reserved bytes never exceed the quota
+
+
+def test_quota_counts_reservations_and_deferred_finish(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+) -> None:
+    """Active sessions reserve declared_size; deferred length is gated at finish."""
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    _set_quota(rw, 1000)
+
+    async def deferred_pre_create() -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(client, _hook("pre-create", size=0, auth=auth, deferred=True), token)
+
+    resp = asyncio.run(deferred_pre_create())
+    assert resp.json().get("RejectUpload", False) is False
+    deferred_id = str(resp.json()["ChangeFileInfo"]["ID"])
+    row = rw.execute(
+        "SELECT declared_size FROM upload_sessions WHERE id = %s", (deferred_id,)
+    ).fetchone()
+    assert row[0] is None  # deferred: no reservation possible at creation
+
+    _create_session(auth, token, app, 600)  # reserves 600 of 1000
+
+    async def second_regular() -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(client, _hook("pre-create", size=500, auth=auth), token)
+
+    rejected = asyncio.run(second_regular()).json()
+    assert rejected["RejectUpload"] is True
+    assert rejected["HTTPResponse"]["StatusCode"] == 429  # 600 reserved + 500 > 1000
+
+    payload = _png_bytes(500, 500)
+    assert len(payload) > 400
+    uploads = storage_root / "staging" / "uploads"
+    (uploads / deferred_id).write_bytes(payload)
+
+    async def prefinish() -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(client, _hook("pre-finish", deferred_id, size=len(payload)), token)
+
+    # 600 (other active) + actual > quota => finish rejects, nothing published.
+    _set_quota(rw, 600 + len(payload) - 1)
+    denied = asyncio.run(prefinish()).json()
+    assert denied["HTTPResponse"]["StatusCode"] == 429
+    assert "quota_exceeded" in denied["HTTPResponse"]["Body"]
+    assert (
+        rw.execute("SELECT status FROM upload_sessions WHERE id = %s", (deferred_id,)).fetchone()[0]
+        == "active"
+    )
+    assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 0
+    assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 0
+
+    _set_quota(rw, 600 + len(payload))  # exact fit
+    allowed = asyncio.run(prefinish())
+    assert allowed.status_code == 200
+    assert allowed.json().get("HTTPResponse") is None
+    final = rw.execute(
+        "SELECT status, file_id, declared_size FROM upload_sessions WHERE id = %s",
+        (deferred_id,),
+    ).fetchone()
+    assert final[0] == "finished" and final[1] is not None and final[2] == len(payload)
+    assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 1
+
+
+def test_concurrent_pre_finish_waits_for_synchronous_scan(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeat pre-finish is never confirmed before the first scan completes."""
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    payload = _png_bytes(10, 10)
+    sid = _create_session(auth, token, app, len(payload))
+    (storage_root / "staging" / "uploads" / sid).write_bytes(payload)
+    service = app.state.upload_service  # type: ignore[attr-defined]
+    real_scan = service.storage._scan
+    scan_started = threading.Event()
+    release_scan = threading.Event()
+
+    def gated_scan(path: object, declared_ext: object, session: object) -> object:
+        if not scan_started.is_set():
+            scan_started.set()
+            assert release_scan.wait(timeout=30)
+        return real_scan(path, declared_ext, session)
+
+    monkeypatch.setattr(service.storage, "_scan", gated_scan)
+    results: list[httpx.Response] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        async def call() -> httpx.Response:
+            async with _client(app) as client:
+                return await _call(client, _hook("pre-finish", sid), token)
+
+        resp = asyncio.run(call())
+        with lock:
+            results.append(resp)
+
+    t1 = threading.Thread(target=worker)
+    t1.start()
+    assert scan_started.wait(timeout=30)
+    # promote's intermediate commit is already visible — exactly the state
+    # that used to trigger a premature idempotent confirmation.
+    row = rw.execute("SELECT status, file_id FROM upload_sessions WHERE id = %s", (sid,)).fetchone()
+    assert row[0] == "finished" and row[1] is not None
+    pending = rw.execute(
+        "SELECT status, scan_status FROM files WHERE id = %s", (str(row[1]),)
+    ).fetchone()
+    assert pending == ("quarantined", "pending")
+
+    t2 = threading.Thread(target=worker)
+    t2.start()
+    t2.join(timeout=1.5)
+    assert t2.is_alive(), "repeat pre-finish confirmed before the first scan finished"
+
+    release_scan.set()
+    t1.join(timeout=30)
+    t2.join(timeout=30)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert len(results) == 2
+    for resp in results:
+        assert resp.status_code == 200
+        assert resp.json().get("HTTPResponse") is None  # success only AFTER scan
+    assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 1
+    assert rw.execute("SELECT ref_count FROM objects").fetchone()[0] == 1
+    assert rw.execute("SELECT count(*) FROM events WHERE type = 'file.scan'").fetchone()[0] == 1
+    assert rw.execute("SELECT status FROM files").fetchone()[0] == "ready"
+
+
+def test_pre_finish_scan_error_then_retry_recovers(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First finish fails on scan; a retry finalizes the pending file exactly once."""
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    payload = _png_bytes(11, 11)
+    sid = _create_session(auth, token, app, len(payload))
+    (storage_root / "staging" / "uploads" / sid).write_bytes(payload)
+    service = app.state.upload_service  # type: ignore[attr-defined]
+    real_scan = service.storage._scan
+    calls = {"n": 0}
+
+    def flaky_scan(path: object, declared_ext: object, session: object) -> object:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("scan boom")
+        return real_scan(path, declared_ext, session)
+
+    monkeypatch.setattr(service.storage, "_scan", flaky_scan)
+
+    async def deliver(type_: str) -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(client, _hook(type_, sid), token)
+
+    first = asyncio.run(deliver("pre-finish"))
+    assert first.status_code == 500  # failed hook — no false success
+    row = rw.execute("SELECT status, file_id FROM upload_sessions WHERE id = %s", (sid,)).fetchone()
+    assert row[0] == "finished" and row[1] is not None
+    pending = rw.execute(
+        "SELECT status, scan_status, scan_report FROM files WHERE id = %s", (str(row[1]),)
+    ).fetchone()
+    assert pending == ("quarantined", "pending", None)
+    assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 0
+
+    retry = asyncio.run(deliver("post-finish"))
+    assert retry.status_code == 200
+    assert retry.json().get("HTTPResponse") is None
+    ready = rw.execute("SELECT status FROM files WHERE id = %s", (str(row[1]),)).fetchone()
+    assert ready[0] == "ready"
+    assert rw.execute("SELECT ref_count FROM objects").fetchone()[0] == 1
+    assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 1
+
+    again = asyncio.run(deliver("post-finish"))
+    assert again.status_code == 200 and again.json().get("HTTPResponse") is None
+    assert rw.execute("SELECT ref_count FROM objects").fetchone()[0] == 1  # no double incref
+
+
+def test_pre_finish_persistent_scan_error_never_confirms_success(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    payload = _png_bytes(12, 12)
+    sid = _create_session(auth, token, app, len(payload))
+    (storage_root / "staging" / "uploads" / sid).write_bytes(payload)
+    service = app.state.upload_service  # type: ignore[attr-defined]
+
+    def always_fail(path: object, declared_ext: object, session: object) -> object:
+        raise RuntimeError("persistent scan failure")
+
+    monkeypatch.setattr(service.storage, "_scan", always_fail)
+
+    async def deliver() -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(client, _hook("pre-finish", sid), token)
+
+    first = asyncio.run(deliver())
+    assert first.status_code == 500
+    second = asyncio.run(deliver())
+    assert second.status_code == 200
+    body = second.json()
+    assert body.get("HTTPResponse") is not None, "must not confirm success"
+    assert body["HTTPResponse"]["StatusCode"] == 503
+    assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 0
+    state = rw.execute("SELECT status, scan_status FROM files").fetchone()
+    assert state == ("quarantined", "pending")

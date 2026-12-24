@@ -81,11 +81,19 @@ def _verify_jwt(session: Session, token: str, secret: str) -> Principal:
         raise AuthError("Invalid credentials") from None
     if claims.get("typ") != "access":
         raise AuthError("Invalid credentials")
+    claim_role = claims.get("role")
+    if claim_role not in ("admin", "user"):
+        # role is mandatory; a token without a valid role claim is rejected.
+        raise AuthError("Invalid credentials")
     try:
         user_id = uuid.UUID(str(claims["sub"]))
     except (ValueError, KeyError):
         raise AuthError("Invalid credentials") from None
     user = _active_user(session, user_id)
+    # The DB is the source of truth: a token issued for another role (stale
+    # after demotion/promotion) must not be honored — reject, never upgrade.
+    if user.role != claim_role:
+        raise AuthError("Invalid credentials")
     return Principal(user_id=user.id, role=user.role, kind="jwt")
 
 

@@ -12,6 +12,23 @@
 ### Planned
 - Этапы 5–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.4.1] - 2026-12-24
+
+### Fixed — ЭТАП 4: corrective-исправления независимой проверки (ветка `stage/4-tus-uploads`, D-043/D-044 без изменений)
+- **Атомарность квот (`uploads/service.py`):** проверка `quota.user_bytes` в pre-create и финальная проверка в pre-finish выполняются под per-user advisory-блокировкой `pg_advisory_xact_lock(hashtext('upload-quota:<user_id>'))` — одновременные pre-create не видят один и тот же снимок и не переполняют квоту; в учёте — файлы пользователя + **зарезервированный `declared_size` активных сессий**; `creation-defer-length` (declared NULL, без резерва) проверяется на фактический размер в pre-finish (429 quota_exceeded, собственный резерв исключается — он конвертируется в файл; fail-closed).
+- **Критическая операция pre-finish (`uploads/service.py`, `storage/service.py`):** `promote` делает промежуточный commit (file row + `file.scan` + `us.status=finished` до сканирования — crash-recovery инвариант), из-за чего повторный finish подтверждал успех до завершения сканирования первой операции. Исправлено: finish сериализуется per-upload flock'ом (`metadata/locks/upload-<id>.lock`, удерживается через промежуточный commit, auto-release при crash); идемпотентное подтверждение — только для терминального состояния файла (ready или финальный вердикт); промежуточное состояние (scan pending) доводится `StorageManager.recover_pending_promote` (rescan quarantine при отсутствии отчёта → `_finalize_blocked` или `complete_promote`; блок-финализация вынесена в общий `_finalize_blocked`), при невозможности — 503 (никогда ложный успех). Crash recovery, идемпотентность и защита от двойного ref_count сохранены.
+- **JWT (`auth/service.py`):** claim `role` обязателен (только `admin`/`user`) и должен совпадать с текущей ролью пользователя в БД; отсутствующий/неизвестный/устаревший role → отказ (401).
+- **Тесты:** +4 unit (JWT: отсутствующий/несовпадающий/неизвестный/совпадающий role); +5 DB на реальном PG17: конкурентный pre-create квоты (6 потоков, квота 1000 → ровно 2 допуска, reserved=1000), резервы активных сессий + deferred finish (429 → освобождение → успех), конкурентный повторный pre-finish ждёт синхронный scan (промежуточное состояние pending видно, второй вызов блокируется, оба успешны только после scan, один file/ref_count/event), ошибка scan → 500 → retry-восстановление (ready, ref_count=1, без дублей), устойчивая ошибка scan → второй вызов 503 (не успех). ASGI-тест-клиент: `raise_app_exceptions=False` (500-ответ envelope как у реального клиента).
+- **Документация:** STORAGE §2/§3 (квоты, порядок блокировок, recovery), API_SPEC §4.5 (pre/post-finish: квота по фактическому размеру, сериализация, терминальность, recovery), SECURITY §5 (role claim), TESTING §2.3 (счётчики).
+
+### Verified (фактически выполнено локально 2026-12-24)
+- backend: pytest **161/161** ✓, ruff ✓, format ✓ (136 файлов), mypy strict ✓ (70 файлов).
+- DB (реальный PG17): `make test-db` **110/110** ✓ (+5 новых).
+- tus e2e: `make test-tus` **11/11** ✓; load: `make test-tus-load` **3/3** ✓ (tusd peak 41.41 MiB/512 MiB); restarts (локально): `make test-tus-restarts` **3/3** ✓.
+- FS: `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓ (1 GiB).
+- Coverage (combine host+container): storage **90%** (≥85) ✓; backend **90%** (≥80) ✓.
+- infra: **45/45** ✓; frontend: eslint/tsc/vitest 9/9/build ✓; gitleaks: no leaks ✓.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added — ЭТАП 4: Большие загрузки (tus), ветка `stage/4-tus-uploads` (D-044)

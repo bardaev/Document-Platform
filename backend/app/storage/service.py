@@ -195,34 +195,7 @@ class StorageManager:
         file.mime_type = report.mime or "application/octet-stream"
 
         if not report.ready_allowed:
-            file.scan_status = report.scan_status
-            event_type = "file.scan_failed" if report.scan_status == "error" else "file.quarantined"
-            outbox.emit(
-                session,
-                type=event_type,
-                aggregate_type="file",
-                aggregate_id=file.id,
-                user_id=owner_id,
-                payload={"scan_status": report.scan_status, "flags": report.flags},
-            )
-            if report.structural_verdict == "block":
-                recorder.record(
-                    session,
-                    actor_type="system",
-                    action="scan.blocked",
-                    target_type="file",
-                    target_id=file.id,
-                    payload={"flags": report.flags},
-                )
-            session.commit()
-            return PromoteResult(
-                file_id=file.id,
-                object_id=uuid.UUID(int=0),
-                sha256=sha,
-                size=size,
-                scan_status=file.scan_status,
-                quarantined=True,
-            )
+            return self._finalize_blocked(session, file, report)
 
         deduplicated = self.store.exists(sha)
         # Seal from THIS promote's own source (stable until our post-commit
@@ -282,6 +255,73 @@ class StorageManager:
             size=obj.size,
             scan_status=file.scan_status,
         )
+
+    def _finalize_blocked(self, session: Session, file: File, report: ScanReport) -> PromoteResult:
+        """Persist a non-ready scan verdict (quarantined / scan_failed + audit)."""
+        file.scan_report = report.model_dump()
+        if report.mime:
+            file.mime_type = report.mime
+        file.scan_status = report.scan_status
+        event_type = "file.scan_failed" if report.scan_status == "error" else "file.quarantined"
+        outbox.emit(
+            session,
+            type=event_type,
+            aggregate_type="file",
+            aggregate_id=file.id,
+            user_id=file.owner_id,
+            payload={"scan_status": report.scan_status, "flags": report.flags},
+        )
+        if report.structural_verdict == "block":
+            recorder.record(
+                session,
+                actor_type="system",
+                action="scan.blocked",
+                target_type="file",
+                target_id=file.id,
+                payload={"flags": report.flags},
+            )
+        session.commit()
+        return PromoteResult(
+            file_id=file.id,
+            object_id=uuid.UUID(int=0),
+            sha256=file.sha256,
+            size=file.size,
+            scan_status=file.scan_status,
+            quarantined=True,
+        )
+
+    def recover_pending_promote(self, session: Session, file_id: uuid.UUID) -> PromoteResult:
+        """Recovery for a promote interrupted after its intermediate commit.
+
+        promote commits the quarantined file row + file.scan BEFORE scanning
+        (crash-recovery invariant). If that process failed or crashed during
+        the scan/attach, a retry must finish the job exactly like promote's
+        post-scan branches instead of confirming success prematurely:
+        re-scan the quarantine copy (when no report was saved) and finalize —
+        blocked verdict -> quarantined outcome, ready verdict -> complete_promote
+        (which re-verifies the content and never double-increments ref_count).
+        """
+        file = session.get(File, file_id)
+        if file is None:
+            raise ObjectNotFound(f"file row missing: {file_id}")
+        if file.status == "ready" and file.object_id is not None:
+            obj = session.get(Object, file.object_id)
+            if obj is not None:
+                return PromoteResult(
+                    file_id=file.id,
+                    object_id=obj.id,
+                    sha256=obj.sha256,
+                    size=obj.size,
+                    scan_status=file.scan_status,
+                    deduplicated=True,
+                )
+        if file.scan_report is None or file.scan_status == "pending":
+            report = self.rescan(session, file_id)
+        else:
+            report = ScanReport.model_validate(file.scan_report)
+        if not report.ready_allowed:
+            return self._finalize_blocked(session, file, report)
+        return self.complete_promote(session, file_id)
 
     def rescan(self, session: Session, file_id: uuid.UUID) -> ScanReport:
         """Re-run structural scan for a quarantined file (admin/maintenance)."""

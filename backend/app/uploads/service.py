@@ -27,7 +27,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.audit import recorder
-from app.auth.service import Principal
+from app.auth.authorization import require_owner
+from app.auth.service import AuthError, Principal
 from app.core.request_context import get_request_id
 from app.core.settings_repo import get_setting
 from app.files.models import File, Folder, UploadSession
@@ -150,12 +151,12 @@ class UploadService:
             if folder_id is None:
                 return _reject(400, "validation_error", "Invalid folder_id")
             folder = session.get(Folder, folder_id)
-            if (
-                folder is None
-                or folder.owner_id != principal.user_id
-                or folder.trashed_at is not None
-            ):
-                return _reject(403, "forbidden", "Folder is not available")
+            if folder is None or folder.trashed_at is not None:
+                return _reject(404, "not_found", "Folder not found")
+            try:
+                require_owner(principal, folder.owner_id, allow_admin=False, resource="Folder")
+            except AuthError:
+                return _reject(404, "not_found", "Folder not found")
         filetype = meta.get("filetype") or None
 
         # creation-defer-length: the size is unknown until the client declares
@@ -413,8 +414,14 @@ class UploadService:
         self, session: Session, principal: Principal, upload_id: uuid.UUID
     ) -> UploadStatusResponse:
         us = session.get(UploadSession, upload_id)
-        if us is None or (principal.role != "admin" and us.user_id != principal.user_id):
+        if us is None:
             raise UploadNotFound("Upload session not found")
+        try:
+            # API contract §4.5: own uploads only, admin may view all; foreign
+            # and missing both map to 404 (IDOR-safe, SECURITY §1).
+            require_owner(principal, us.user_id, allow_admin=True, resource="Upload session")
+        except AuthError:
+            raise UploadNotFound("Upload session not found") from None
         scan_status: str | None = None
         if us.file_id is not None:
             file = session.get(File, us.file_id)

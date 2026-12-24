@@ -55,6 +55,8 @@ def test_openapi_lists_auth_endpoints() -> None:
         "/api/v1/auth/sessions": "get",
         "/api/v1/auth/sessions/{family_id}": "delete",
         "/api/v1/auth/ws-ticket": "post",
+        "/api/v1/auth/api-keys": "get",
+        "/api/v1/auth/api-keys/{key_id}": "delete",
     }
     for path, method in expected.items():
         assert path in paths, path
@@ -66,3 +68,5 @@ def test_openapi_lists_auth_endpoints() -> None:
     # 204 endpoints declare no response body schema.
     logout = paths["/api/v1/auth/logout"]["post"]
     assert "204" in logout["responses"]
+    assert "post" in paths["/api/v1/auth/api-keys"]
+    assert "201" in paths["/api/v1/auth/api-keys"]["post"]["responses"]

@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "Document Platform"
-    version: str = "0.5.0"
+    version: str = "0.5.2"
     environment: Environment = "dev"
     log_level: str = "INFO"
     storage_root: Path = Path("/srv/document-platform")

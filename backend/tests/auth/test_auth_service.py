@@ -289,6 +289,53 @@ def test_api_key_unknown_or_bad_prefix_rejected() -> None:
             authenticate(session, f"ApiKey {key}", keyring=KEYRING)  # type: ignore[arg-type]
 
 
+def test_api_key_principal_carries_key_id_and_admin_scope_is_role_bound() -> None:
+    user = _user(role="user")
+    key = "dpk_" + "f" * 43
+    row = _api_key(user, key, scopes=["admin:*"])
+    session = _StubSession(user=user, api_key=row)
+    principal = authenticate(session, f"ApiKey {key}", keyring=KEYRING)  # type: ignore[arg-type]
+    assert principal.api_key_id == row.id
+    assert principal.role == "user"
+    for scope in ("admin:*", "files:write"):
+        with pytest.raises(AuthError) as exc:
+            authenticate(session, f"ApiKey {key}", keyring=KEYRING, required_scope=scope)  # type: ignore[arg-type]
+        assert exc.value.status == 403
+
+    admin = _user(role="admin")
+    admin_key = "dpk_" + "g" * 43
+    admin_row = _api_key(admin, admin_key, scopes=["admin:*"])
+    admin_session = _StubSession(user=admin, api_key=admin_row)
+    admin_principal = authenticate(
+        admin_session,  # type: ignore[arg-type]
+        f"ApiKey {admin_key}",
+        keyring=KEYRING,
+        required_scope="admin:*",
+    )
+    assert admin_principal.api_key_id == admin_row.id
+    wildcard = authenticate(
+        admin_session,  # type: ignore[arg-type]
+        f"ApiKey {admin_key}",
+        keyring=KEYRING,
+        required_scope="files:write",
+    )
+    assert wildcard.role == "admin"
+
+
+def test_api_key_inactive_or_locked_owner_rejected_generically() -> None:
+    for overrides in (
+        {"is_active": False},
+        {"locked_until": datetime.now(UTC) + timedelta(minutes=5)},
+    ):
+        user = _user(**overrides)
+        key = "dpk_" + "h" * 43
+        session = _StubSession(user=user, api_key=_api_key(user, key))
+        with pytest.raises(AuthError) as exc:
+            authenticate(session, f"ApiKey {key}", keyring=KEYRING)  # type: ignore[arg-type]
+        assert exc.value.status == 401
+        assert str(exc.value) == "Invalid credentials"
+
+
 def test_internal_token_comparison() -> None:
     assert verify_internal_token("tok-123", "tok-123")
     assert not verify_internal_token("tok-124", "tok-123")

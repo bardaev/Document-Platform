@@ -31,7 +31,25 @@ from app.core.secrets import SecretError, read_secret_file
 
 MIN_JWT_SECRET_BYTES = 32  # >= 256 bit (SECURITY.md §5)
 API_KEY_PREFIX = "dpk_"
+API_KEY_PREFIX_LENGTH = 12  # "dpk_" + 8 chars for display (DATABASE.md §3.3)
+API_KEY_SECRET_BYTES = 32  # 256-bit entropy -> 43 url-safe chars (SECURITY.md §7)
 JWT_ALGORITHM = "HS256"
+
+# API key scopes (SECURITY.md §7, API_SPECIFICATION.md §1.1, D-046).
+SCOPE_FILES_READ = "files:read"
+SCOPE_FILES_WRITE = "files:write"
+SCOPE_JOBS_READ = "jobs:read"
+SCOPE_JOBS_WRITE = "jobs:write"
+SCOPE_NOTIFICATIONS_READ = "notifications:read"
+SCOPE_ADMIN = "admin:*"
+USER_SCOPES: tuple[str, ...] = (
+    SCOPE_FILES_READ,
+    SCOPE_FILES_WRITE,
+    SCOPE_JOBS_READ,
+    SCOPE_JOBS_WRITE,
+    SCOPE_NOTIFICATIONS_READ,
+)
+ALLOWED_SCOPES: tuple[str, ...] = USER_SCOPES + (SCOPE_ADMIN,)
 
 # Brute-force policy (SECURITY.md §10, D-045).
 MAX_FAILED_ATTEMPTS = 5
@@ -42,9 +60,21 @@ LOCKOUT_MAX_SECONDS = 24 * 3600
 class AuthError(Exception):
     """Authentication/authorization failure; message is safe to expose."""
 
-    def __init__(self, message: str = "Authentication required", *, status: int = 401) -> None:
+    def __init__(
+        self,
+        message: str = "Authentication required",
+        *,
+        status: int = 401,
+        code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.code = code or {
+            401: "unauthorized",
+            403: "forbidden",
+            404: "not_found",
+            503: "service_unavailable",
+        }.get(status, "forbidden")
 
 
 @dataclass(frozen=True)
@@ -53,6 +83,23 @@ class Principal:
     role: str
     kind: str  # "jwt" | "api_key"
     scopes: tuple[str, ...] = ()
+    api_key_id: uuid.UUID | None = None
+
+
+def api_key_has_scope(role: str, scopes: tuple[str, ...], required_scope: str) -> bool:
+    """Check an API key scope against its owner's CURRENT role (D-046).
+
+    `admin:*` is a wildcard ONLY for a user whose DB role is admin; a stale
+    key carrying admin:* after demotion never gains admin rights. The other
+    direction is also role-bound: `admin:*` satisfies admin-scoped endpoints
+    only for an admin.
+    """
+    has_admin_scope = SCOPE_ADMIN in scopes
+    if required_scope.startswith("admin:"):
+        return role == "admin" and required_scope in scopes
+    if required_scope in scopes:
+        return True
+    return role == "admin" and has_admin_scope
 
 
 @dataclass(frozen=True)
@@ -194,6 +241,8 @@ def _verify_jwt(session: Session, token: str, keyring: JwtKeyring) -> Principal:
 
 
 def _verify_api_key(session: Session, key: str, required_scope: str | None) -> Principal:
+    # Every failure path returns the same generic 401: responses must not
+    # reveal whether a prefix/hash matched or why the key was rejected.
     if not key.startswith(API_KEY_PREFIX):
         raise AuthError("Invalid credentials")
     key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -203,13 +252,21 @@ def _verify_api_key(session: Session, key: str, required_scope: str | None) -> P
         raise AuthError("Invalid credentials")
     if row.expires_at is not None and row.expires_at <= now:
         raise AuthError("Invalid credentials")
-    user = _active_user(session, row.user_id)
+    try:
+        user = _active_user(session, row.user_id)
+    except AuthError:
+        # Inactive/locked owner must look identical to an invalid key.
+        raise AuthError("Invalid credentials") from None
     scopes = tuple(row.scopes)
-    if required_scope is not None:
-        allowed = required_scope in scopes or (user.role == "admin" and "admin:*" in scopes)
-        if not allowed:
-            raise AuthError("Insufficient scope", status=403)
-    return Principal(user_id=user.id, role=user.role, kind="api_key", scopes=scopes)
+    if required_scope is not None and not api_key_has_scope(user.role, scopes, required_scope):
+        raise AuthError("Insufficient scope", status=403)
+    return Principal(
+        user_id=user.id,
+        role=user.role,
+        kind="api_key",
+        scopes=scopes,
+        api_key_id=row.id,
+    )
 
 
 def authenticate(

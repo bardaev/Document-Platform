@@ -269,7 +269,7 @@ def test_pre_create_disk_and_clamav_fail_closed(
     asyncio.run(scenario())
 
 
-def test_pre_create_foreign_folder_forbidden(
+def test_pre_create_foreign_folder_not_found(
     app: object,
     rw: psycopg.Connection,
     user_id: str,
@@ -297,7 +297,8 @@ def test_pre_create_foreign_folder_forbidden(
                 ),
                 token,
             )
-            assert _rejection(resp)["code"] == "forbidden"
+            # Foreign and missing folders are indistinguishable (404, SECURITY §1).
+            assert _rejection(resp)["code"] == "not_found"
 
     asyncio.run(scenario())
 

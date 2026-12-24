@@ -62,3 +62,27 @@ class SessionsResponse(BaseModel):
 class WsTicketResponse(BaseModel):
     ticket: str
     expires_in: int
+
+
+class ApiKeyCreateRequest(BaseModel):
+    name: str
+    scopes: list[str]
+    expires_at: datetime | None = None
+
+
+class ApiKeyItem(BaseModel):
+    id: uuid.UUID
+    name: str
+    key_prefix: str
+    scopes: list[str]
+    expires_at: datetime | None = None
+    last_used_at: datetime | None = None
+    created_at: datetime
+
+
+class ApiKeyCreatedResponse(ApiKeyItem):
+    secret: str
+
+
+class ApiKeyListResponse(BaseModel):
+    items: list[ApiKeyItem]

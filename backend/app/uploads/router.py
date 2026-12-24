@@ -20,7 +20,13 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.auth.service import AuthError, JwtKeyring, authenticate, verify_internal_token
+from app.auth.authorization import FILES_WRITE, FilesReadPrincipal, enforce_access
+from app.auth.service import (
+    AuthError,
+    JwtKeyring,
+    authenticate,
+    verify_internal_token,
+)
 from app.core.errors import _envelope
 from app.uploads.schemas import TusHookRequest, TusHookResponse, UploadStatusResponse
 from app.uploads.service import UploadNotFound, UploadService, _error_body, _fail
@@ -50,17 +56,12 @@ def build_uploads_router() -> APIRouter:
                     if keyring is None:
                         return _fail(503, "service_unavailable", "Authentication is not configured")
                     try:
-                        principal = authenticate(
-                            session,
-                            authorization,
-                            keyring=keyring,
-                            required_scope="files:write",
-                        )
+                        principal = authenticate(session, authorization, keyring=keyring)
+                        enforce_access(principal, FILES_WRITE)
                     except AuthError as exc:
-                        code = "unauthorized" if exc.status == 401 else "forbidden"
                         return TusHookResponse(
                             RejectUpload=True,
-                            HTTPResponse=_error_body(exc.status, code, str(exc)),
+                            HTTPResponse=_error_body(exc.status, exc.code, str(exc)),
                         )
                     return service.pre_create(session, req, principal)
                 if req.Type == "post-receive":
@@ -80,25 +81,18 @@ def build_uploads_router() -> APIRouter:
         tags=["uploads"],
     )
     async def upload_status(
-        request: Request, upload_id: uuid.UUID
+        request: Request,
+        upload_id: uuid.UUID,
+        principal: FilesReadPrincipal,
     ) -> JSONResponse | UploadStatusResponse:
         state = request.app.state
-        keyring: JwtKeyring | None = getattr(state, "jwt_keyring", None)
         service: UploadService | None = getattr(state, "upload_service", None)
         factory: sessionmaker[Session] | None = getattr(state, "sync_session_factory", None)
-        if keyring is None or service is None or factory is None:
+        if service is None or factory is None:
             return _envelope(503, "service_unavailable", "Upload service is unavailable")
-        authorization = request.headers.get("Authorization")
 
         def work() -> JSONResponse | UploadStatusResponse:
             with factory() as session:
-                try:
-                    principal = authenticate(
-                        session, authorization, keyring=keyring, required_scope="files:read"
-                    )
-                except AuthError as exc:
-                    code = "unauthorized" if exc.status == 401 else "forbidden"
-                    return _envelope(exc.status, code, str(exc))
                 try:
                     return service.status(session, principal, upload_id)
                 except UploadNotFound:

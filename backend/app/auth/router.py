@@ -19,11 +19,17 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
+from pydantic import ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.auth import flows
+from app.auth import api_keys, flows
+from app.auth.authorization import AuthManagementPrincipal
 from app.auth.models import User
 from app.auth.schemas import (
+    ApiKeyCreatedResponse,
+    ApiKeyCreateRequest,
+    ApiKeyItem,
+    ApiKeyListResponse,
     LoginRequest,
     LoginResponse,
     MeResponse,
@@ -34,7 +40,7 @@ from app.auth.schemas import (
     UserPublic,
     WsTicketResponse,
 )
-from app.auth.service import AuthError, JwtKeyring, Principal, authenticate
+from app.auth.service import JwtKeyring
 from app.auth.ws_ticket import WsTicketStore, WsTicketUnavailable
 from app.core.config import Settings
 from app.core.errors import _envelope
@@ -172,21 +178,6 @@ def _clear_refresh_cookie(response: Response, settings: Settings) -> None:
     )
 
 
-def _authenticate_jwt(
-    session: Session, request: Request, keyring: JwtKeyring
-) -> tuple[Principal | None, JSONResponse | None]:
-    try:
-        principal = authenticate(session, request.headers.get("Authorization"), keyring=keyring)
-    except AuthError as exc:
-        code = "unauthorized" if exc.status == 401 else "forbidden"
-        return None, _envelope(exc.status, code, str(exc))
-    if principal.kind != "jwt":
-        return None, _envelope(
-            403, "forbidden", "API keys are not accepted for auth management endpoints"
-        )
-    return principal, None
-
-
 def _state(request: Request) -> tuple[Any, Any, Any, Any]:
     state = request.app.state
     keyring: JwtKeyring | None = getattr(state, "jwt_keyring", None)
@@ -295,9 +286,12 @@ def build_auth_router() -> APIRouter:
         return await run_in_threadpool(work)
 
     @router.post("/api/v1/auth/logout", status_code=204, response_model=None, tags=["auth"])
-    async def logout(request: Request) -> Response:
-        keyring, factory, settings, _store = _state(request)
-        if keyring is None or factory is None or settings is None:
+    async def logout(
+        request: Request,
+        principal: AuthManagementPrincipal,
+    ) -> Response:
+        _keyring, factory, settings, _store = _state(request)
+        if factory is None or settings is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
         meta = _client_meta(request)
         raw_cookie = request.cookies.get(COOKIE_NAME)
@@ -307,13 +301,6 @@ def build_auth_router() -> APIRouter:
                 csrf = _csrf_error(request, session, require_header=True)
                 if csrf is not None:
                     return csrf
-                principal, error = _authenticate_jwt(session, request, keyring)
-                if error is not None or principal is None:
-                    return (
-                        error
-                        if error is not None
-                        else _envelope(401, "unauthorized", "Authentication required")
-                    )
                 flows.logout(
                     session,
                     principal_user_id=principal.user_id,
@@ -327,20 +314,16 @@ def build_auth_router() -> APIRouter:
         return await run_in_threadpool(work)
 
     @router.get("/api/v1/auth/me", response_model=MeResponse, tags=["auth"])
-    async def me(request: Request) -> JSONResponse:
-        keyring, factory, _settings, _store = _state(request)
-        if keyring is None or factory is None:
+    async def me(
+        request: Request,
+        principal: AuthManagementPrincipal,
+    ) -> JSONResponse:
+        _keyring, factory, _settings, _store = _state(request)
+        if factory is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
 
         def work() -> JSONResponse:
             with factory() as session:
-                principal, error = _authenticate_jwt(session, request, keyring)
-                if error is not None or principal is None:
-                    return (
-                        error
-                        if error is not None
-                        else _envelope(401, "unauthorized", "Authentication required")
-                    )
                 user = session.get(User, principal.user_id)
                 if user is None or not user.is_active:
                     return _envelope(401, "unauthorized", "Invalid credentials")
@@ -357,9 +340,13 @@ def build_auth_router() -> APIRouter:
         return await run_in_threadpool(work)
 
     @router.post("/api/v1/auth/password", status_code=204, response_model=None, tags=["auth"])
-    async def change_password(request: Request, body: PasswordChangeRequest) -> Response:
-        keyring, factory, settings, _store = _state(request)
-        if keyring is None or factory is None or settings is None:
+    async def change_password(
+        request: Request,
+        body: PasswordChangeRequest,
+        principal: AuthManagementPrincipal,
+    ) -> Response:
+        _keyring, factory, settings, _store = _state(request)
+        if factory is None or settings is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
         meta = _client_meta(request)
 
@@ -368,13 +355,6 @@ def build_auth_router() -> APIRouter:
                 csrf = _csrf_error(request, session, require_header=True)
                 if csrf is not None:
                     return csrf
-                principal, error = _authenticate_jwt(session, request, keyring)
-                if error is not None or principal is None:
-                    return (
-                        error
-                        if error is not None
-                        else _envelope(401, "unauthorized", "Authentication required")
-                    )
                 try:
                     flows.change_password(
                         session,
@@ -392,21 +372,17 @@ def build_auth_router() -> APIRouter:
         return await run_in_threadpool(work)
 
     @router.get("/api/v1/auth/sessions", response_model=SessionsResponse, tags=["auth"])
-    async def sessions(request: Request) -> JSONResponse:
-        keyring, factory, _settings, _store = _state(request)
-        if keyring is None or factory is None:
+    async def sessions(
+        request: Request,
+        principal: AuthManagementPrincipal,
+    ) -> JSONResponse:
+        _keyring, factory, _settings, _store = _state(request)
+        if factory is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
         raw_cookie = request.cookies.get(COOKIE_NAME)
 
         def work() -> JSONResponse:
             with factory() as session:
-                principal, error = _authenticate_jwt(session, request, keyring)
-                if error is not None or principal is None:
-                    return (
-                        error
-                        if error is not None
-                        else _envelope(401, "unauthorized", "Authentication required")
-                    )
                 infos = flows.list_sessions(
                     session,
                     principal_user_id=principal.user_id,
@@ -431,22 +407,19 @@ def build_auth_router() -> APIRouter:
     @router.delete(
         "/api/v1/auth/sessions/{family_id}", status_code=204, response_model=None, tags=["auth"]
     )
-    async def revoke_session(request: Request, family_id: uuid.UUID) -> Response:
-        keyring, factory, settings, _store = _state(request)
-        if keyring is None or factory is None or settings is None:
+    async def revoke_session(
+        request: Request,
+        family_id: uuid.UUID,
+        principal: AuthManagementPrincipal,
+    ) -> Response:
+        _keyring, factory, settings, _store = _state(request)
+        if factory is None or settings is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
         meta = _client_meta(request)
         raw_cookie = request.cookies.get(COOKIE_NAME)
 
         def work() -> Response:
             with factory() as session:
-                principal, error = _authenticate_jwt(session, request, keyring)
-                if error is not None or principal is None:
-                    return (
-                        error
-                        if error is not None
-                        else _envelope(401, "unauthorized", "Authentication required")
-                    )
                 try:
                     was_current = flows.revoke_session(
                         session,
@@ -465,25 +438,13 @@ def build_auth_router() -> APIRouter:
         return await run_in_threadpool(work)
 
     @router.post("/api/v1/auth/ws-ticket", response_model=WsTicketResponse, tags=["auth"])
-    async def ws_ticket(request: Request) -> JSONResponse:
-        keyring, factory, settings, store = _state(request)
-        if keyring is None or factory is None or settings is None:
+    async def ws_ticket(
+        request: Request,
+        principal: AuthManagementPrincipal,
+    ) -> JSONResponse:
+        _keyring, _factory, settings, store = _state(request)
+        if settings is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
-
-        def authenticate_work() -> Principal | JSONResponse:
-            with factory() as session:
-                principal, error = _authenticate_jwt(session, request, keyring)
-                if error is not None or principal is None:
-                    return (
-                        error
-                        if error is not None
-                        else _envelope(401, "unauthorized", "Authentication required")
-                    )
-                return principal
-
-        principal = await run_in_threadpool(authenticate_work)
-        if isinstance(principal, JSONResponse):
-            return principal
         if store is None:
             return _envelope(503, "service_unavailable", "Ticket service is unavailable")
         try:
@@ -492,5 +453,104 @@ def build_auth_router() -> APIRouter:
             return _envelope(503, "service_unavailable", "Ticket service is unavailable")
         payload = WsTicketResponse(ticket=ticket, expires_in=settings.auth_ws_ticket_ttl_s)
         return JSONResponse(status_code=200, content=payload.model_dump(mode="json"))
+
+    @router.get("/api/v1/auth/api-keys", response_model=ApiKeyListResponse, tags=["auth"])
+    async def list_api_keys(
+        request: Request,
+        principal: AuthManagementPrincipal,
+    ) -> JSONResponse:
+        _keyring, factory, _settings, _store = _state(request)
+        if factory is None:
+            return _envelope(503, "service_unavailable", "Authentication is not configured")
+
+        def work() -> JSONResponse:
+            with factory() as session:
+                rows = api_keys.list_api_keys(session, principal=principal)
+                payload = ApiKeyListResponse(
+                    items=[
+                        ApiKeyItem(
+                            id=row.id,
+                            name=row.name,
+                            key_prefix=row.key_prefix,
+                            scopes=list(row.scopes),
+                            expires_at=row.expires_at,
+                            last_used_at=row.last_used_at,
+                            created_at=row.created_at,
+                        )
+                        for row in rows
+                    ]
+                )
+                return JSONResponse(status_code=200, content=payload.model_dump(mode="json"))
+
+        return await run_in_threadpool(work)
+
+    @router.post(
+        "/api/v1/auth/api-keys",
+        response_model=ApiKeyCreatedResponse,
+        status_code=201,
+        tags=["auth"],
+    )
+    async def create_api_key(
+        request: Request,
+        principal: AuthManagementPrincipal,
+    ) -> JSONResponse:
+        _keyring, factory, _settings, _store = _state(request)
+        if factory is None:
+            return _envelope(503, "service_unavailable", "Authentication is not configured")
+        try:
+            body = ApiKeyCreateRequest.model_validate_json(await request.body())
+        except (ValidationError, ValueError, TypeError):
+            return _envelope(400, "validation_error", "Request validation failed")
+        meta = _client_meta(request)
+
+        def work() -> JSONResponse:
+            with factory() as session:
+                try:
+                    row, raw_secret = api_keys.create_api_key(
+                        session,
+                        principal=principal,
+                        name=body.name,
+                        scopes=body.scopes,
+                        expires_at=body.expires_at,
+                        meta=meta,
+                    )
+                except flows.AuthFlowError as exc:
+                    return _error_response(exc)
+                payload = ApiKeyCreatedResponse(
+                    id=row.id,
+                    name=row.name,
+                    key_prefix=row.key_prefix,
+                    scopes=list(row.scopes),
+                    expires_at=row.expires_at,
+                    last_used_at=row.last_used_at,
+                    created_at=row.created_at,
+                    secret=raw_secret,
+                )
+                return JSONResponse(status_code=201, content=payload.model_dump(mode="json"))
+
+        return await run_in_threadpool(work)
+
+    @router.delete(
+        "/api/v1/auth/api-keys/{key_id}", status_code=204, response_model=None, tags=["auth"]
+    )
+    async def revoke_api_key(
+        request: Request,
+        key_id: uuid.UUID,
+        principal: AuthManagementPrincipal,
+    ) -> Response:
+        _keyring, factory, _settings, _store = _state(request)
+        if factory is None:
+            return _envelope(503, "service_unavailable", "Authentication is not configured")
+        meta = _client_meta(request)
+
+        def work() -> Response:
+            with factory() as session:
+                try:
+                    api_keys.revoke_api_key(session, principal=principal, key_id=key_id, meta=meta)
+                except flows.AuthFlowError as exc:
+                    return _error_response(exc)
+                return Response(status_code=204)
+
+        return await run_in_threadpool(work)
 
     return router

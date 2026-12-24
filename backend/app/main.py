@@ -17,6 +17,10 @@ from redis.asyncio import Redis
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.auth.authorization import (
+    ApiKeyUsageTracker,
+    register_authorization_error_handlers,
+)
 from app.auth.router import build_auth_router
 from app.auth.service import load_jwt_keyring
 from app.auth.ws_ticket import WsTicketStore
@@ -137,8 +141,10 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
     app.state.jwt_keyring = None
     app.state.internal_hook_token = None
     app.state.ws_ticket_store = None
+    app.state.api_key_usage_tracker = ApiKeyUsageTracker()
     app.state.settings = resolved
     register_error_handlers(app)
+    register_authorization_error_handlers(app)
     app.include_router(build_health_router(resolved))
     app.include_router(build_uploads_router())
     app.include_router(build_auth_router())

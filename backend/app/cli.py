@@ -215,26 +215,27 @@ def cmd_storage_preview(sha: str, format_key: str, thumbnail: bool) -> int:
 
 
 def cmd_mint_access_token(username: str, ttl_minutes: int) -> int:
-    """Stage-4 stopgap token issuance (D-044) until the stage-5 login flow.
+    """Operator token issuance for CLI tooling (admin side; no refresh cookie).
 
-    The token is printed to stdout for the operator; it is never logged.
+    Uses the current JWT key (kid in header/claims, D-045). The token is
+    printed to stdout for the operator; it is never logged.
     """
     from sqlalchemy import select
 
     from app.auth.models import User
-    from app.auth.service import load_jwt_secret, mint_access_token
+    from app.auth.service import load_jwt_keyring, mint_access_token
     from app.core.config import get_settings
     from app.core.db import create_sync_engine_from_settings, sync_session_factory
 
     settings = get_settings()
-    secret = load_jwt_secret(settings.jwt_secret_file)
+    keyring = load_jwt_keyring(settings)
     engine = create_sync_engine_from_settings(settings)
     with sync_session_factory(engine)() as session:
         user = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if user is None or not user.is_active:
             print("ERROR: user not found or inactive", file=sys.stderr)
             return 1
-        token = mint_access_token(user, secret, ttl_minutes=ttl_minutes)
+        token = mint_access_token(user, keyring, ttl_minutes=ttl_minutes)
     print(token)
     return 0
 

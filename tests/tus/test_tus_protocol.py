@@ -219,13 +219,15 @@ def test_foreign_status_not_leaked(
     location = create_upload(client, auth, 1024)
     sid = upload_id(location)
     other = rw.execute(
-        "INSERT INTO users (username, password_hash, role) VALUES (%s, 'x', 'user') RETURNING id",
+        "INSERT INTO users (username, password_hash, role, password_changed_at) "
+        "VALUES (%s, 'x', 'user', now() - interval '1 hour') RETURNING id",
         (f"foreign-{uuid.uuid4().hex[:8]}",),
     ).fetchone()[0]
     from app.auth.models import User
-    from app.auth.service import mint_access_token
+    from app.auth.service import JwtKeyring, mint_access_token
 
     other_user = User(id=other, username="f", password_hash="x", role="user", is_active=True)
-    other_auth = f"Bearer {mint_access_token(other_user, jwt_secret, ttl_minutes=30)}"
+    keyring = JwtKeyring(current_kid="v1", current_secret=jwt_secret)
+    other_auth = f"Bearer {mint_access_token(other_user, keyring, ttl_minutes=30)}"
     resp = client.get(f"/api/v1/uploads/{sid}", headers={"Authorization": other_auth})
     assert resp.status_code == 404

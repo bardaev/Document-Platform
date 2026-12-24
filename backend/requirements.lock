@@ -54,6 +54,7 @@ pyjwt==2.10.1
 pytest==9.2.0
 pytest-cov==7.1.0
 python-dotenv==1.2.4
+redis==6.4.0
 requests==2.34.2
 ruff==0.17.7
 SQLAlchemy==2.1.10

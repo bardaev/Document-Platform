@@ -13,10 +13,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from opentelemetry.sdk.trace import TracerProvider
+from redis.asyncio import Redis
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from app.auth.service import load_jwt_secret
+from app.auth.router import build_auth_router
+from app.auth.service import load_jwt_keyring
+from app.auth.ws_ticket import WsTicketStore
 from app.core.config import Settings, get_settings
 from app.core.db import (
     create_async_engine_from_settings,
@@ -71,11 +74,11 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
             )
             storage = StorageManager(resolved.storage_root, factory, clamav_scanner=scanner)
             app.state.upload_service = UploadService(storage, max_size=resolved.upload_max_size)
-        app.state.jwt_secret = None
+        app.state.jwt_keyring = None
         try:
-            app.state.jwt_secret = load_jwt_secret(resolved.jwt_secret_file)
+            app.state.jwt_keyring = load_jwt_keyring(resolved)
         except SecretError as exc:
-            logger.warning("jwt secret not loaded: %s", exc)
+            logger.warning("jwt keyring not loaded: %s", exc)
         app.state.internal_hook_token = None
         if resolved.internal_hook_token_file is not None:
             try:
@@ -83,9 +86,35 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
             except SecretError as exc:
                 logger.warning("internal hook token not loaded: %s", exc)
 
+        # Stage 5.1 (D-045): WS-ticket store — Redis used ONLY for one-time
+        # tickets. Missing secret/config => store is None => fail-closed 503.
+        app.state.ws_ticket_store = None
+        redis_client: Redis | None = None
+        if resolved.redis_password_file is not None:
+            try:
+                redis_password = read_secret_file(resolved.redis_password_file)
+                redis_client = Redis(
+                    host=resolved.redis_host,
+                    port=resolved.redis_port,
+                    password=redis_password,
+                    decode_responses=True,
+                    socket_timeout=resolved.redis_timeout_s,
+                    socket_connect_timeout=resolved.redis_timeout_s,
+                )
+                app.state.ws_ticket_store = WsTicketStore(
+                    redis_client, ttl_s=resolved.auth_ws_ticket_ttl_s
+                )
+            except SecretError as exc:
+                logger.warning("redis secret not loaded: %s", exc)
+
         app.state.ready = True
         yield
         app.state.ready = False
+        if redis_client is not None:
+            try:
+                await redis_client.aclose()
+            except Exception:  # noqa: BLE001 — shutdown best effort
+                logger.warning("redis client close failed")
         if engine is not None:
             await engine.dispose()
         if sync_engine is not None:
@@ -105,11 +134,14 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
     app.state.db_engine = None
     app.state.sync_session_factory = None
     app.state.upload_service = None
-    app.state.jwt_secret = None
+    app.state.jwt_keyring = None
     app.state.internal_hook_token = None
+    app.state.ws_ticket_store = None
+    app.state.settings = resolved
     register_error_handlers(app)
     app.include_router(build_health_router(resolved))
     app.include_router(build_uploads_router())
+    app.include_router(build_auth_router())
     return app
 
 

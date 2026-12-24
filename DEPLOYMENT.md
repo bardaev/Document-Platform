@@ -240,7 +240,8 @@ TLS-режимы (SECURITY.md §3, D-031): **public — целевой** (дом
 | `app_ro_password` | чтение для мониторинга/диагностики — этап 2 | `openssl rand -base64 32` |
 | `backup_password` | pg_dump + чтение WAL — этап 2 | `openssl rand -base64 32` |
 | REDIS_PASSWORD | Redis requirepass | аналогично: `openssl rand -base64 32` |
-| JWT_SECRET | HS256 подпись (≥256 бит) | `openssl rand -base64 48` |
+| JWT_SECRET | HS256 подпись (≥256 бит), текущий ключ keyring | `openssl rand -base64 48` (ротация — §8) |
+| jwt_secret_previous | предыдущий JWT-ключ на grace-период ротации (Compose secret; пустой placeholder допустим) | `cat jwt_secret > jwt_secret_previous` перед ротацией |
 | INTERNAL_HOOK_TOKEN | tusd hooks → API | `openssl rand -base64 32` |
 | BOOTSTRAP_ADMIN_PASSWORD | первый admin | интерактивно/менеджер паролей |
 | RESTIC_PASSWORD / RESTIC_REPOSITORY | offsite-репозиторий (D-041) | `openssl rand -base64 48`; адрес — при развёртывании |
@@ -277,7 +278,14 @@ Restart policy: `unless-stopped`; healthcheck-зависимости через 
 ## 8. Операционные процедуры
 
 - **Перезапуск сервиса**: `docker compose restart <svc>`; worker — drain (перестать принимать, дождаться текущих) через maintenance-режим при обновлении.
-- **Ротация JWT**: добавить новый kid в secrets → rolling restart api → старый kid удалить через 15 мин.
+- **Ротация JWT (D-045)** — штатная процедура через Compose secrets (без ручных правок контейнеров; оба файла смонтированы в api: `deploy/secrets/jwt_secret` → `/run/secrets/jwt_secret` и `deploy/secrets/jwt_secret_previous` → `/run/secrets/jwt_secret_previous`; пустой placeholder `jwt_secret_previous` создаёт `make secrets-init`, пока `DP_JWT_PREVIOUS_KID` пуст — файл игнорируется):
+  1. Скопировать старый ключ в previous: `cat deploy/secrets/jwt_secret > deploy/secrets/jwt_secret_previous`.
+  2. Сгенерировать новый текущий ключ: `openssl rand -base64 48 > deploy/secrets/jwt_secret`.
+  3. В `.env` задать `DP_JWT_KID=<новый kid>` (например `v2`) и `DP_JWT_PREVIOUS_KID=<старый kid>` (например `v1`). Файлы секретов и переменные передаются в api Compose'ом (секреты — только файлами, значения не логируются).
+  4. Пересоздать api: `docker compose --env-file .env -f deploy/compose/compose.yml up -d --force-recreate api` (rolling restart).
+  5. Проверить: новые токены выпускаются с `kid=<новый>` (подписаны новым ключом), ранее выданные access JWT принимаются previous-ключом (grace).
+  6. Через ≥15 мин (все прежние access истекли): убрать previous из `.env` (`DP_JWT_PREVIOUS_KID=` пусто) и пересоздать api; старые токены теперь отклоняются (401). Файл `deploy/secrets/jwt_secret_previous` можно оставить пустым placeholder'ом (`make secrets-init` не перезаписывает существующий).
+  Неизвестный kid → 401; предыдущий kid обязан отличаться от текущего; ошибка конфигурации keyring → fail-closed (auth 503).
 - **Обновление сертификатов**: Caddy ACME автоматически (public); internal CA — перевыпуск по инструкции.
 - **Бэкап/восстановление**: BACKUP_RESTORE.md (локальный + обязательный offsite); перед обновлением — pre_update набор.
 - **Обновление версии**: UPDATE_MANAGEMENT.md §3.

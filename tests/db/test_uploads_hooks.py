@@ -38,7 +38,11 @@ def app(sm: object, storage_root: Path) -> object:
     storage = StorageManager(storage_root, factory, clamav_scanner=ClamdUnavailable())
     application.state.sync_session_factory = factory
     application.state.upload_service = UploadService(storage, max_size=settings.upload_max_size)
-    application.state.jwt_secret = Path("/run/secrets/jwt_secret").read_text().strip()
+    from app.auth.service import JwtKeyring
+
+    secret = Path("/run/secrets/jwt_secret").read_text().strip()
+    application.state.jwt_keyring = JwtKeyring(current_kid="v1", current_secret=secret)
+    application.state.jwt_secret = secret
     application.state.internal_hook_token = (
         Path("/run/secrets/internal_hook_token").read_text().strip()
     )
@@ -58,10 +62,11 @@ def jwt_secret(app: object) -> str:
 
 def _mint(jwt_secret: str, user_id: str, role: str = "admin") -> str:
     from app.auth.models import User
-    from app.auth.service import mint_access_token
+    from app.auth.service import JwtKeyring, mint_access_token
 
     user = User(id=uuid.UUID(user_id), username="u", password_hash="x", role=role, is_active=True)
-    return mint_access_token(user, jwt_secret)
+    keyring = JwtKeyring(current_kid="v1", current_secret=jwt_secret)
+    return mint_access_token(user, keyring)
 
 
 def _hook(
@@ -168,8 +173,8 @@ def test_pre_create_rejects_missing_invalid_and_foreign_auth(
             # Valid JWT of ANOTHER user must create the session for THAT user,
             # never for a client-claimed identity.
             other = rw.execute(
-                "INSERT INTO users (username, password_hash, role) "
-                "VALUES ('other', 'x', 'user') RETURNING id"
+                "INSERT INTO users (username, password_hash, role, password_changed_at) "
+                "VALUES ('other', 'x', 'user', now() - interval '1 hour') RETURNING id"
             ).fetchone()[0]
             resp = await _call(
                 client,
@@ -273,8 +278,8 @@ def test_pre_create_foreign_folder_forbidden(
     jwt_secret: str,
 ) -> None:
     other = rw.execute(
-        "INSERT INTO users (username, password_hash, role) "
-        "VALUES ('other2', 'x', 'user') RETURNING id"
+        "INSERT INTO users (username, password_hash, role, password_changed_at) "
+        "VALUES ('other2', 'x', 'user', now() - interval '1 hour') RETURNING id"
     ).fetchone()[0]
     folder = rw.execute(
         "INSERT INTO folders (owner_id, name) VALUES (%s, 'private') RETURNING id", (str(other),)
@@ -467,8 +472,8 @@ def test_status_endpoint_owner_foreign_admin(
 ) -> None:
     sid = _create_session(f"Bearer {_mint(jwt_secret, user_id)}", token, app, 77)
     other = rw.execute(
-        "INSERT INTO users (username, password_hash, role) "
-        "VALUES ('other3', 'x', 'user') RETURNING id"
+        "INSERT INTO users (username, password_hash, role, password_changed_at) "
+        "VALUES ('other3', 'x', 'user', now() - interval '1 hour') RETURNING id"
     ).fetchone()[0]
 
     async def scenario() -> None:

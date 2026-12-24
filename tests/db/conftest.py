@@ -130,8 +130,9 @@ def clean_storage(storage_root: Path) -> None:
 @pytest.fixture
 def user_id(rw: psycopg.Connection) -> str:
     row = rw.execute(
-        "INSERT INTO users (username, password_hash, role) "
-        "VALUES ('testuser', '$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$hash', 'admin') "
+        "INSERT INTO users (username, password_hash, role, password_changed_at) "
+        "VALUES ('testuser', '$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$hash', 'admin', "
+        "now() - interval '1 hour') "
         "RETURNING id"
     ).fetchone()
     assert row is not None

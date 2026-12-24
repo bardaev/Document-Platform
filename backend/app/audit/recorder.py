@@ -25,6 +25,8 @@ def record(
     result: str = "success",
     payload: dict[str, Any] | None = None,
     request_id: uuid.UUID | None = None,
+    ip: str | None = None,
+    user_agent: str | None = None,
 ) -> AuditLog:
     entry = AuditLog(
         actor_type=actor_type,
@@ -35,6 +37,8 @@ def record(
         result=result,
         payload=payload or {},
         request_id=request_id,
+        ip=ip,
+        user_agent=user_agent,
     )
     session.add(entry)
     return entry

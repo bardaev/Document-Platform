@@ -42,16 +42,17 @@
 ## 4. Пароли: Argon2id
 
 - Библиотека `argon2-cffi` (D-007). Параметры: **m=65536 KiB (64 MiB), t=3, p=4**, salt 16 B, hash 32 B (encoded string хранится в `users.password_hash`).
-- Политика пароля: ≥ 12 символов, проверка по списку утечек не обязательна в v1 (offline personal server), запрет пустых/тривиальных; смена пароля инвалидирует все refresh-семейства.
+- Политика пароля: ≥ 12 символов, верхняя граница 1024 (вход отклоняется до хеширования), проверка по списку утечек не обязательна в v1 (offline personal server), запрет пустых/тривиальных (один повторяющийся символ); смена пароля инвалидирует все refresh-семейства и access JWT (по `password_changed_at`); неверный текущий пароль при смене → `400 validation_error` (D-045).
 - Rehash при login, если параметры устарели (прозрачное усиление).
 - Пароли никогда не логируются; bootstrap-пароль из env/секрета, не в коде.
 
 ## 5. JWT access
 
 - HS256 (D-006): секрет ≥ 256 бит из секрета развёртывания; монолит — один верификатор, асимметрия не нужна в v1; путь к RS/EdDSA при выносе сервисов зафиксирован.
-- Claims: `sub`, `role`, `iat`, `exp` (15 мин), `jti`, `typ=access`, `kid` (версия ключа).
+- Claims: `sub`, `role`, `iat`, `exp` (15 мин), `jti` (обязателен, валидный UUID; отсутствие/некорректность → 401), `typ=access`, `kid` (версия ключа).
 - Хранение на клиенте: **только в памяти** (не localStorage/sessionStorage) — снижение риска XSS-кражи; после перезагрузки страницы — refresh-flow.
-- Ротация секрета: два активных kid (grace 15 мин), процедура в DEPLOYMENT.md; все access истекают естественно.
+- Ротация секрета (D-045): `DP_JWT_KID` (default `v1`) + `DP_JWT_SECRET_FILE` подписывают новые токены; опциональный предыдущий ключ `DP_JWT_PREVIOUS_KID`/`DP_JWT_PREVIOUS_SECRET_FILE` используется ТОЛЬКО для верификации (grace ≥15 мин). В Compose оба файла — secrets (`jwt_secret`, `jwt_secret_previous`); активность previous управляется `DP_JWT_PREVIOUS_KID` (пустой = неактивен, placeholder-файл игнорируется); процедура — DEPLOYMENT.md §8. `kid` дублируется в JWT header и claims; неизвестный/отсутствующий/несогласованный kid → 401. Алгоритм зафиксирован серверно (HS256), из заголовка токена не берётся. Процедура — DEPLOYMENT.md §8.
+- Инвалидация после смены пароля (D-045): токен с `iat < users.password_changed_at` отклоняется; выдача ставит `iat = max(now, ceil(password_changed_at))`, поэтому свежий токен не отвергается (PyJWT future-iat заменён явным правилом).
 - Проверка на каждом запросе: подпись, exp, typ, активность пользователя (`is_active`), блокировка (`locked_until`). **D-044:** claim `role` обязателен (только `admin`/`user`) и должен совпадать с текущей ролью пользователя в БД — токен без role или с несовпадающей/устаревшей ролью отклоняется (БД — источник истины).
 - **Этап 4 (D-044, minimal auth загрузок):** реализована верификация Bearer JWT (HS256, claims выше) и ApiKey `dpk_` (SHA256-lookup, scope `files:write`/`files:read`, expires/revoked) в `app/auth/service.py`; выпуск токенов до этапа 5 — временный CLI `mint-access-token` (admin-инструмент, токен не логируется). Login/registration/refresh/rotation — этап 5, не реализованы и не имитируются. Отсутствующие секреты → fail-closed 503, анонимные загрузки невозможны.
 
@@ -63,6 +64,7 @@
 - **Reuse detection**: предъявление уже ротированного/отозванного токена ⇒ отзыв всего семейства, аудит `auth.refresh_reuse`, уведомление пользователю, требование повторного login.
 - Logout / смена пароля / admin-завершение сессии ⇒ отзыв семейства. Истёкшие токены чистит retention.
 - CSRF-защита refresh-эндпоинта — §12.
+- Конкурентные refresh (D-045): ротация — одна транзакция с `SELECT … FOR UPDATE` строки токена; старый помечается `rotated`, новый (тот же `family_id`, `parent_id`) вставляется и коммитится ДО ответа (ошибка/rollback не выдаёт незафиксированный токен). Два одновременных refresh с одним токеном: ровно один успешен, второй обнаруживает reuse и отзывает семейство — клиент обязан сериализовать refresh-запросы.
 
 ## 7. API Keys
 
@@ -79,6 +81,7 @@
 - Подключение `?ticket=`: валидация → привязка user_id/role → hello. Повторное использование → close 4002.
 - Ticket маскируется в access-логах Caddy/API (query-параметр `ticket` → `***`).
 - Reconnect: новый ticket; права перепроверяются при каждом подключении и подписке на канал.
+- Реализация этапа 5.1 (D-045): изолированный `WsTicketStore` на `redis-py` asyncio (только tickets, без общего Redis-менеджера): ключ `ticket:<sha256(ticket)>`, значение — минимальный контекст `{user_id, role}`, `SET … EX 30 NX`; погашение — атомарный `GETDEL` (Redis 7.4); недоступность Redis/таймаут → fail-closed 503 `service_unavailable`; сырой ticket в Redis/логах не хранится.
 
 ## 9. Rate Limiting
 
@@ -101,7 +104,7 @@ Redis token-bucket (счётчики эфемерны; при потере Redis
 ## 10. Защита от перебора паролей
 
 - `users.failed_attempts` (PG — источник истины): после 5 неудач → `locked_until = now + 15 мин × 2^(n-5)`, cap 24 ч.
-- Успешный login сбрасывает счётчик. Lockout — аудит `auth.lockout` + уведомление.
+- Успешный login сбрасывает счётчик. Lockout — аудит `auth.lockout` + уведомление. Обновление счётчика/блокировки — под `SELECT … FOR UPDATE` строки users (конкурентные login не теряют попытки). Попытки во время активной блокировки счётчик не увеличивают (нет бесконечного продления); заблокированный login → `429 rate_limited` + `Retry-After` (D-045, кода `account_locked` в контракте нет).
 - Одинаковый ответ и тайминг для «нет пользователя» / «неверный пароль» (без enumerate); константное время проверки (dummy-hash при отсутствии пользователя).
 - Admin unlock: `POST /users/{id}/unlock`. Глобальный IP-лимит login (§9) против распределённого перебора.
 
@@ -117,6 +120,7 @@ Redis token-bucket (счётчики эфемерны; при потере Redis
 - Cookie используется только для refresh (Path=/api/v1/auth): защита — **SameSite=Strict** + проверка `Origin/Referer` против allowlist + обязательный кастомный заголовок `X-Requested-With: dp` на refresh/logout/password (простые формы такой заголовок не отправят).
 - Login: JSON content-type + Origin-проверка (login CSRF).
 - State-changing GET запрещены (кроме безопасных чтений); download — GET, но без side-effects.
+- Реализация этапа 5.1 (D-045): refresh/logout/password требуют `X-Requested-With: dp`; Origin/Referer (если присутствует) должен совпадать с Host запроса (same-origin) или `security.cors.allowed_origins` (settings); login требует `Content-Type: application/json` (иначе 415) + Origin-проверка при наличии; cookie `dp_refresh` — HttpOnly, SameSite=Strict, Path=/api/v1/auth, Max-Age 30 дней, Secure управляется `DP_COOKIE_SECURE` (default true; test/dev — false для plain-http).
 
 ## 13. Security Headers (Caddy, иллюстративно)
 

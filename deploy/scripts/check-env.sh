@@ -20,11 +20,11 @@ else
 fi
 
 # Required secret files (existence and non-emptiness only; values never printed).
-for name in pg_password redis_password app.env caddy.env app_rw_password app_migrator_password app_ro_password backup_password jwt_secret internal_hook_token; do
+for name in pg_password redis_password app.env caddy.env app_rw_password app_migrator_password app_ro_password backup_password jwt_secret jwt_secret_previous internal_hook_token; do
   path="$DEPLOY_DIR/secrets/$name"
   if [[ ! -f "$path" ]]; then
     fail "deploy/secrets/$name not found — run 'make secrets-init' (dev) or create it securely"
-  elif [[ ! -s "$path" && "$name" != "app.env" ]]; then
+  elif [[ ! -s "$path" && "$name" != "app.env" && "$name" != "jwt_secret_previous" ]]; then
     fail "deploy/secrets/$name is empty — regenerate with 'make secrets-init'"
   else
     perms="$(stat -c '%a' "$path")"

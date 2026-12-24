@@ -26,7 +26,7 @@
 
 | Каталог | api | tusd | workers | Примечание |
 |---------|-----|------|---------|------------|
-| staging/uploads | ro (hooks читают для promote) | rw | — | tusd data-dir |
+| staging/uploads | rw (D-044: promote потребляет handoff-источник, cleanup удаляет просроченные файлы) | rw | — | tusd data-dir |
 | objects | ro | — | ro (вход) + rw только через Storage Manager promote | файлы 0444, каталоги 0555 после seal |
 | quarantine | rw | — | rw (scan) | изолирован от objects |
 | trash | rw | — | — | retention purge |
@@ -45,21 +45,18 @@
 
 ## 3. Загрузка: tus protocol
 
-tusd 2 (протокол tus 1.0.0) — sidecar за Caddy (`/files/tus/`). Extensions: `creation`, `termination`, `expiration`. Max size: 5 GiB (конфигурируемо).
+tusd 2.5 (протокол tus 1.0.0, пиннингованный digest) — sidecar за Caddy (`/files/tus/`, `handle` без strip). Фактические расширения tusd: `creation`, `creation-with-upload`, `termination`, `concatenation`, `creation-defer-length`. **Расширение `expiration` tusd не поддерживает** (D-044): TTL сессии 24 ч обеспечивает API (`upload_sessions.expires_at` + cleanup). Max size: 5 GiB (`DP_UPLOAD_MAX_SIZE`, конфигурируемо; контролируется и tusd `-max-size`, и admission).
 
-Поток (детали API — API_SPECIFICATION.md §4.5):
+Поток (детали API — API_SPECIFICATION.md §4.5; все hooks — один внутренний endpoint `POST /internal/tus`, X-Internal-Token + сетевая изоляция):
 
-1. **pre-create hook → API**: аутентификация (Bearer/ApiKey), Admission Controller (квота пользователя, disk free, per-family size cap), создание `upload_sessions`. Отказ → 4xx клиенту до приёма байтов.
-2. **PATCH чанками**: клиент шлёт чанки (рекомендация UI: 8–32 MiB), tusd пишет в `staging/uploads/<id>`; докачка после обрыва через HEAD + offset. Память tusd ограничена (буферы чанков), контейнерный лимит 512 MiB.
-3. **post-finish hook → API**:
-   - потоковый SHA256 файла (чанки 8 MiB, `hashlib`);
-   - перемещение staging → `quarantine/<sha256>` (rename в пределах одной ФС — атомарно);
-   - транзакция: `files(status=quarantined, scan_status=pending)` + outbox `file.scan`;
-   - relay диспетчеризует scan-задачу (worker-maintenance).
-4. **Сканирование** (FILE_SECURITY.md): clean → promote quarantine → objects (`ref_count++`, seal 0444), `files.status=ready`, outbox `file.ready`; infected/suspicious → остаётся в quarantine, `scan_status`, уведомление, событие, политика block/warn; ошибка/недоступность ClamAV (required) → fail-closed: файл quarantined, конвертация запрещена, retry после восстановления.
-5. **expiration**: сессии старше 24 ч — tusd expiration + Recovery orphan_cleanup удаляет staging-файлы.
+1. **pre-create hook → API** (синхронный): аутентификация (Bearer JWT HS256 / ApiKey `files:write`, этап 4 minimal — D-044), Admission (size cap, квота `quota.user_bytes`, disk free, доступность clamd в on/required, права на folder), создание `upload_sessions` со статусом active. Hook возвращает tusd **UUID как upload id** (`ChangeFileInfo.ID`) и нормализованные metadata; `upload_sessions.id` = tus upload id. Отказ (`RejectUpload` + HTTPResponse) → 4xx клиенту до приёма байтов.
+2. **PATCH чанками**: клиент шлёт чанки (рекомендация UI: 8–32 MiB), tusd пишет в `staging/uploads/<id>` (+ `<id>.info`); докачка после обрыва через HEAD + offset. **post-receive hook** обновляет offset монотонно, только для active-сессий; частота ограничена tusd `-progress-hooks-interval` (5 s). Память tusd ограничена контейнерным лимитом 512 MiB.
+3. **pre-finish hook → API** (синхронный, критический; ошибка hook → ошибка клиенту, ложного успеха нет): сверка фактического размера с declared; handoff-hardlink `staging/uploads/<id>.handoff`; `StorageManager.promote(upload_session_id=…)` — потоковый SHA256 (8 MiB), quarantine, `files(status=quarantined)` + outbox `file.scan` в одной транзакции, синхронный scan (D-043; relay/worker — этапы 6–7). Оригинал tusd остаётся в staging для HEAD/termination до очистки. **post-finish** (асинхронный в tusd) — идемпотентное подтверждение того же handoff.
+4. **Сканирование** (FILE_SECURITY.md): clean → objects (`ref_count++`, seal 0444), `files.status=ready`, outbox `file.ready`; infected/suspicious → остаётся в quarantine, `scan_status`, событие, политика block/warn; ошибка/недоступность ClamAV (required) → fail-closed: файл quarantined, конвертация запрещена, retry после восстановления.
+5. **post-terminate hook**: active → cancelled + удаление staging-файлов tusd; завершённые опубликованные файлы не затрагиваются; повтор безопасен.
+6. **expiration/cleanup**: `cleanup_staging` (CLI `storage-cleanup`) переводит просроченные active-сессии в expired и удаляет их staging-файлы (`.info`/`.handoff` включительно); для finished/cancelled сессий старше TTL удаляются staging-остатки (объекты в objects/ не трогаются); сироты без сессий — по возрасту. Блокировка строки сессии (FOR UPDATE SKIP LOCKED) защищает от гонок с pre-finish.
 
-Гарантии: байты сначала на диск (fsync по политике tusd), метаданные — после; сироты staging не считаются файлами и чистятся sweep-ом. Повторный post-finish идемпотентен (по upload_id).
+Гарантии: байты сначала на диск (tusd), метаданные — после; сироты staging не считаются файлами и чистятся sweep-ом. Повторный pre-finish/post-finish идемпотентен (по upload_session_id: существующий file_id возвращается без повторного promote/ref_count/события).
 
 ## 4. Выдача: потоковая, HTTP Range
 

@@ -282,6 +282,20 @@
 **Альтернативы:** ждать этапа 6 для scan/превью (отклонено: этапы 3–4 требуют работающий lifecycle quarantine→ready); отдельный временный maintenance-контейнер (отклонено: лишняя сущность, обратимо переносится в Worker на этапе 6).
 **Следствия:** новые обязательные runtime-технологии не вводятся (инструменты уже в проектном toolset Worker); перенос операций в Worker/sandbox на этапе 6 — штатная эволюция, не архитектурный слом; изоляция задач (D-012) не ослабляется — sandbox-ограничения появятся со своим этапом.
 
+### D-044 — Этап 4: фактический протокол tusd 2.5 и минимальная аутентификация загрузок
+**Статус:** принято (подтверждено пользователем 2026-12-24; отклонения от документов этапа 0 зафиксированы ниже).
+**Контекст:** спецификации этапа 0 (STORAGE §3, API_SPEC §4.5, DEPLOYMENT §3) описывали tusd с расширением `expiration`, флагом `-timeout 24h` и синхронным `post-finish`; фактический tusd v2.5.0 это не поддерживает. Матрица STORAGE §1 давала API staging ro, но promote этапа 3 потребляет источник (unlink). Загрузки не могут быть анонимными, полная auth — этап 5.
+**Решение:**
+1. **staging/uploads rw для API** (матрица STORAGE §1 обновляется): promote потребляет источник, handoff-hardlink и cleanup требуют записи; tusd остаётся rw, публичного доступа к staging нет.
+2. **Expiration — серверная сторона:** tusd не поддерживает расширение expiration и не имеет флага `-timeout`; TTL сессии 24 ч задаётся `expires_at` (settings `retention.upload_sessions_hours`) и cleanup (expired + удаление staging). tusd `-network-timeout 60s` — только мёртвые соединения. Discovery отдаёт фактические расширения tusd (creation, creation-with-upload, termination, concatenation, creation-defer-length).
+3. **Критическая передача файла — синхронный `pre-finish` hook** (tusd `PreFinishResponseCallback`: ошибка hook → ошибка клиенту, ложного успеха нет); `post-finish` (асинхронный fire-and-forget в tusd) — идемпотентное подтверждение/fallback. Handoff: hardlink `staging/uploads/<id>.handoff` → `StorageManager.promote(upload_session_id=…)` (SHA256 8 MiB, quarantine, files, outbox `file.scan` в одной транзакции); оригинал tusd остаётся для HEAD/termination до очистки.
+4. **X-Internal-Token инжектирует Caddy** на маршруте `/files/tus/*` (значение читается из секрет-файла при старте контейнера; клиентский заголовок перезаписывается), tusd форвардит его hooks через `-hooks-http-forward-headers Authorization,X-Internal-Token`; на `/api/*` клиентский X-Internal-Token снимается. Внутренние endpoints `/internal/*` не маршрутизируются Caddy (404) + сетевая изоляция.
+5. **Минимальная auth этапа 4** (совместима с этапом 5, без login/registration/refresh): верификация `Authorization: Bearer <JWT HS256>` по D-006/SECURITY §5 (подпись секретом ≥256 бит из секрет-файла, exp/typ=access/sub/role, is_active/locked_until) и `Authorization: ApiKey dpk_…` по SECURITY §7 (SHA256-lookup, scope `files:write`, expires/revoked); временный CLI `mint-access-token` для выпуска токенов до этапа 5. user_id берётся только из проверенного токена/ключа, никогда из metadata клиента.
+6. **upload id = UUID:** pre-create hook генерирует UUID, создаёт `upload_sessions` и возвращает tusd `ChangeFileInfo.ID` (tusd принимает hook-id); `upload_sessions.id` = tus upload id, отдельный mapping не нужен. Минимальная миграция 0002: CHECK `upload_sessions.status IN ('active','finished','cancelled','expired')` (обратимая).
+7. **Документы приводятся к факту:** API_SPEC §4.5 (pre-finish, фактические расширения, relay этапа 7 — scan синхронный по D-043), STORAGE §1/§3, DEPLOYMENT §3/§5, SECURITY §2/§5, DATABASE §3.7.
+**Альтернативы:** ждать этапа 5 для auth (отклонено: анонимные загрузки запрещены); собственный tus-сервер вместо tusd (отклонено: требование этапа); post-finish как критический hook (отклонено: асинхронный, ошибка не доходит до клиента — ложный успех).
+**Следствия:** hook-клиент tusd не имеет настраиваемого таймаута (известное ограничение: API отвечает быстро, retry 3×1s на сетевые ошибки, сетевая изоляция); concatenation/creation-defer-length рекламируются tusd и обрабатываются hooks обобщённо; quota/disk/admission используют существующие settings и `StorageManager.disk_admission`.
+
 ## 2. Реестр противоречий и разрешение
 
 | # | Противоречие | Разрешение | ADR |
@@ -300,6 +314,7 @@
 | 12 | Offsite optional vs требование обязательной удалённой копии | трёхуровневая стратегия + обязательный шифрованный restic-offsite | D-023/041 |
 | 13 | Фиксированные ресурсные профили/concurrency/бюджеты vs непостоянное использование и разнообразие серверов | Adaptive Resource Management: discovery + динамический бюджет + регулирование запуска; три режима; protective caps сохранены; D-040 — исторический ориентир | D-042/040 |
 | 14 | «Использовать свободные ресурсы» vs «не допускать OOM/защитить соседей» | безопасный динамический бюджет с резервом/headroom; защитные потолки; мониторинг ≠ гарантия защиты соседей (OS-изоляция) | D-042 |
+| 15 | Спеки этапа 0 (expiration/-timeout/синхронный post-finish/staging ro) vs фактический tusd 2.5 и promote этапа 3 | серверный expiration; pre-finish как критический синхронный hook; Caddy-инъекция X-Internal-Token; staging rw для API; минимальная auth этапа 4 | D-044 |
 
 Необъяснённых противоречий не осталось. Новые противоречия фиксируются здесь до реализации.
 
@@ -368,3 +383,4 @@
 | 2026-12-14 | D-025 | Формулировка назначения locust согласована: подтверждение адаптивной модели, не фиксированного профиля |
 | 2026-12-14 | D-042 (уточнение 2) | Follow-up 2: cgroup headroom — поуровневый min headroom с парностью max/current одной cgroup; siblings через current предка; fallback при недоступном parent current (без подстановки child current); platform ceiling null=auto без смешения scopes; сценарии A–H (RESOURCE §18, TESTING §9.1), счётчик этапа 21 синхронизирован (23); история D-042/D-040 сохранена |
 | 2026-12-23 | D-043 | Новый ADR: операционные default'ы этапа 3 — storage-операции в API/CLI до этапа 6 (пинненные qpdf/mupdf/libvips в образе API); ClamAV-клиент этапа 3 + контейнер 20f; coverage-gates combine host+container (storage 89% ≥85%, backend 90% ≥80%) |
+| 2026-12-24 | D-044 | Новый ADR (подтверждён пользователем): этап 4 — фактический протокол tusd 2.5 (серверный expiration, pre-finish как критический синхронный hook, Caddy-инъекция X-Internal-Token, UUID через ChangeFileInfo.ID), staging rw для API, минимальная auth JWT HS256/ApiKey + CLI mint-access-token, миграция 0002 CHECK upload_sessions.status; правки STORAGE/API_SPEC/DEPLOYMENT/SECURITY/DATABASE |

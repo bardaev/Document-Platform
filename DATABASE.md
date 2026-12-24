@@ -188,6 +188,8 @@ CREATE TABLE upload_sessions (
     declared_size bigint,
     offset      bigint NOT NULL DEFAULT 0,
     status      text NOT NULL DEFAULT 'active',    -- active | finished | cancelled | expired
+                -- CHECK ck_upload_sessions_status (миграция 0002, этап 4/D-044):
+                -- status IN ('active','finished','cancelled','expired')
     folder_id   uuid REFERENCES folders(id),
     sha256      char(64),                          -- заполняется post-finish
     file_id     uuid REFERENCES files(id),

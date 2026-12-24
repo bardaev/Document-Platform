@@ -148,20 +148,21 @@ Download: чанки 8 MiB, один Range за запрос (multipart ranges �
 
 | Метод | Путь | Назначение |
 |-------|------|------------|
-| OPTIONS | `/files/tus/` | Discovery: `Tus-Version: 1.0.0`, `Tus-Extension: creation,termination,expiration`, `Tus-Max-Size: 5368709120` |
-| POST | `/files/tus/` | Creation: `Upload-Length`, `Upload-Metadata: filename <b64>,folder_id <b64>,filetype <b64>`; Authorization обязателен |
-| HEAD | `/files/{tus_id}` | `Upload-Offset`, `Upload-Length` (докачка) |
-| PATCH | `/files/tus/{id}` | Чанки (`Content-Type: application/offset+octet-stream`) |
+| OPTIONS | `/files/tus/` | Discovery: `Tus-Version: 1.0.0`, `Tus-Extension: creation,creation-with-upload,termination,concatenation,creation-defer-length` (фактические расширения tusd 2.5; **expiration не поддерживается tusd** — TTL серверный, D-044), `Tus-Max-Size: 5368709120` |
+| POST | `/files/tus/` | Creation: `Upload-Length` (или `Upload-Defer-Length: 1`), `Upload-Metadata: filename <b64>,folder_id <b64>,filetype <b64>`; Authorization обязателен (Bearer JWT / ApiKey `files:write`) |
+| HEAD | `/files/tus/{id}` | `Upload-Offset`, `Upload-Length` (докачка) |
+| PATCH | `/files/tus/{id}` | Чанки (`Content-Type: application/offset+octet-stream`); рекомендуемый размер чанка 8–32 MiB |
 | DELETE | `/files/tus/{id}` | Отмена загрузки |
 
-Hooks tusd → внутренние эндпоинты API (не публичные, только docker-сеть):
+Hooks tusd → один внутренний endpoint `POST /internal/tus` (не публичный: Caddy отдаёт 404 на `/internal/*`, только docker-сеть; аутентификация вызовов — `X-Internal-Token`, инжектируется Caddy на tus-маршруте и форвардится tusd вместе с Authorization). Тело — JSON tusd `{Type, Event:{Upload, HTTPRequest}}`; ответ — `{HTTPResponse?, RejectUpload?, ChangeFileInfo?, StopUpload?}`:
 
-- `pre-create`: проверка JWT/API-key, Admission (quota, size cap, disk, доступность clamd в required-режиме), создание `upload_sessions`, возврат разрешённых metadata. Отказ → tusd отдаёт 4xx клиенту.
-- `post-receive`: обновление offset (throttle).
-- `post-finish`: потоковый SHA256, promote staging → quarantine, `files(status=quarantined)` + outbox `file.scan` (одна транзакция), постановка scan-задачи через relay.
-- `post-terminate`: отмена сессии, очистка staging.
+- `pre-create` (синхронный): проверка JWT/API-key, Admission (size cap, quota, disk, доступность clamd в on/required, права на folder), создание `upload_sessions`; возврат UUID как upload id (`ChangeFileInfo.ID`) и нормализованных metadata. Отказ (`RejectUpload` + `HTTPResponse`) → tusd отдаёт 4xx клиенту до приёма байтов.
+- `post-receive`: монотонное обновление offset active-сессии; throttle — tusd `-progress-hooks-interval` (5 s).
+- `pre-finish` (синхронный, критический): сверка declared/actual size, потоковый SHA256 (8 MiB), handoff-hardlink → `StorageManager.promote`: quarantine + `files(status=quarantined)` + outbox `file.scan` в одной транзакции; scan синхронный (D-043, relay/worker — этапы 6–7). Ошибка hook → ошибка клиенту (ложного успеха нет).
+- `post-finish` (асинхронный в tusd): идемпотентное подтверждение того же handoff; повтор не создаёт дубликатов файлов/событий и не увеличивает ref_count.
+- `post-terminate`: active → cancelled, очистка staging-файлов tusd; опубликованные файлы не затрагиваются; повтор безопасен.
 
-Статус загрузки для клиента: `GET /api/v1/uploads/{id}` → `{status, offset, file_id?, scan_status?}`; финал — WS-событие `file.ready` / `file.quarantined`. Незавершённые сессии живут 24 ч.
+Статус загрузки для клиента: `GET /api/v1/uploads/{id}` (аутентификация; только свои загрузки, admin — все; чужие/несуществующие → 404) → `{id, status, offset, declared_size?, file_id?, scan_status?, sha256?, created_at, expires_at, finished_at?}`; финал — WS-событие `file.ready` / `file.quarantined` (этап 7). Незавершённые сессии живут 24 ч (`retention.upload_sessions_hours`), просроченные переводятся в expired и чистятся `storage-cleanup`.
 
 ### 4.6 Jobs / Batches
 

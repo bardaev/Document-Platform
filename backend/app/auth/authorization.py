@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
@@ -150,6 +150,36 @@ def touch_api_key_last_used(
     return True
 
 
+def resolve_principal(
+    session: Session,
+    authorization: str | None,
+    *,
+    keyring: JwtKeyring,
+    policy: AccessPolicy,
+    tracker: ApiKeyUsageTracker,
+    now: datetime | None = None,
+) -> Principal:
+    """Single synchronous auth/authz path shared by HTTP deps and internal hooks.
+
+    Authenticates the credential, applies the endpoint policy, and only after
+    both succeed records API key usage throttled via `touch_api_key_last_used`
+    (invalid credentials or insufficient scope never touch last_used_at).
+    """
+    principal = authenticate(session, authorization, keyring=keyring)
+    enforce_access(principal, policy)
+    if principal.kind == "api_key" and principal.api_key_id is not None:
+        touch_api_key_last_used(session, principal.api_key_id, tracker, now=now)
+    return principal
+
+
+def get_usage_tracker(state: Any) -> ApiKeyUsageTracker:
+    tracker: ApiKeyUsageTracker | None = getattr(state, "api_key_usage_tracker", None)
+    if tracker is None:
+        tracker = ApiKeyUsageTracker()
+        state.api_key_usage_tracker = tracker
+    return tracker
+
+
 def _state(request: Request) -> tuple[JwtKeyring | None, sessionmaker[Session] | None]:
     state = request.app.state
     return (
@@ -158,29 +188,22 @@ def _state(request: Request) -> tuple[JwtKeyring | None, sessionmaker[Session] |
     )
 
 
-def _usage_tracker(request: Request) -> ApiKeyUsageTracker:
-    state = request.app.state
-    tracker: ApiKeyUsageTracker | None = getattr(state, "api_key_usage_tracker", None)
-    if tracker is None:
-        tracker = ApiKeyUsageTracker()
-        state.api_key_usage_tracker = tracker
-    return tracker
-
-
 async def _resolve_principal(request: Request, policy: AccessPolicy) -> Principal:
     keyring, factory = _state(request)
     if keyring is None or factory is None:
         raise AuthError("Authentication is not configured", status=503, code="service_unavailable")
-    tracker = _usage_tracker(request)
+    tracker = get_usage_tracker(request.app.state)
     authorization = request.headers.get("Authorization")
 
     def work() -> Principal:
         with factory() as session:
-            principal = authenticate(session, authorization, keyring=keyring)
-            enforce_access(principal, policy)
-            if principal.kind == "api_key" and principal.api_key_id is not None:
-                touch_api_key_last_used(session, principal.api_key_id, tracker)
-            return principal
+            return resolve_principal(
+                session,
+                authorization,
+                keyring=keyring,
+                policy=policy,
+                tracker=tracker,
+            )
 
     return await run_in_threadpool(work)
 

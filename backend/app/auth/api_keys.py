@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import unicodedata
 import uuid
 from datetime import UTC, datetime
 
@@ -81,15 +82,18 @@ def _validate_create(
 ) -> tuple[str, list[str], datetime | None]:
     if not isinstance(name, str):
         raise AuthFlowError(400, "validation_error", "Invalid API key name")
-    cleaned_name = name.strip()
-    if not (1 <= len(cleaned_name) <= API_KEY_NAME_MAX_LENGTH):
+    # Block ALL Unicode control characters (Cc: C0, DEL, C1 incl. U+0085/U+009F)
+    # before trimming: checking after trim would let trailing C1 whitespace
+    # (U+0085) slip through str.strip().
+    if any(unicodedata.category(ch) == "Cc" for ch in name):
         raise AuthFlowError(
             400,
             "validation_error",
             "Invalid API key name",
             details={"field": "name"},
         )
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned_name):
+    cleaned_name = name.strip()
+    if not (1 <= len(cleaned_name) <= API_KEY_NAME_MAX_LENGTH):
         raise AuthFlowError(
             400,
             "validation_error",

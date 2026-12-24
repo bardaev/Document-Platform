@@ -8,8 +8,10 @@ deliberately interrupted state, not just happy paths.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import secrets
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -1224,3 +1226,169 @@ def test_cleanup_between_failed_scan_and_recovery_preserves_recovery(
     # Published object survives subsequent cleanups.
     service.storage.cleanup_staging()
     assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 1
+
+
+def _insert_api_key(rw: psycopg.Connection, user_id: str, scope: str) -> tuple[str, str]:
+    raw = "dpk_" + secrets.token_urlsafe(32)
+    key_id = rw.execute(
+        "INSERT INTO api_keys (user_id, name, key_prefix, key_hash, scopes) "
+        "VALUES (%s, %s, %s, %s, ARRAY[%s]) RETURNING id",
+        (
+            user_id,
+            f"tus-{uuid.uuid4().hex[:8]}",
+            raw[:12],
+            hashlib.sha256(raw.encode()).hexdigest(),
+            scope,
+        ),
+    ).fetchone()[0]
+    return str(key_id), raw
+
+
+def _last_used(rw: psycopg.Connection, key_id: str) -> object:
+    return rw.execute("SELECT last_used_at FROM api_keys WHERE id = %s", (key_id,)).fetchone()[0]
+
+
+def test_pre_create_api_key_updates_last_used_at_with_throttle(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+) -> None:
+    key_id, raw = _insert_api_key(rw, user_id, "files:write")
+    assert _last_used(rw, key_id) is None
+
+    async def call() -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(
+                client,
+                _hook("pre-create", size=10, auth=f"ApiKey {raw}"),
+                token,
+            )
+
+    first = asyncio.run(call())
+    assert first.status_code == 200
+    assert first.json().get("RejectUpload", False) is False
+    first_used = _last_used(rw, key_id)
+    assert first_used is not None
+
+    # Second request within the 60s throttle must not write last_used_at.
+    second = asyncio.run(call())
+    assert second.status_code == 200
+    assert second.json().get("RejectUpload", False) is False
+    assert _last_used(rw, key_id) == first_used
+    assert rw.execute("SELECT count(*) FROM upload_sessions").fetchone()[0] == 2
+
+
+def test_pre_create_api_key_invalid_auth_does_not_update_last_used(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+) -> None:
+    key_id, raw = _insert_api_key(rw, user_id, "files:write")
+    unknown = "dpk_" + secrets.token_urlsafe(32)
+
+    async def scenario() -> tuple[httpx.Response, httpx.Response, httpx.Response, httpx.Response]:
+        async with _client(app) as client:
+            unknown_key = await _call(
+                client,
+                _hook("pre-create", size=10, auth=f"ApiKey {unknown}"),
+                token,
+            )
+            missing = await _call(client, _hook("pre-create", size=10), token)
+            tampered = await _call(
+                client,
+                _hook("pre-create", size=10, auth=f"ApiKey {raw}x"),
+                token,
+            )
+            bad_internal = await _call(
+                client,
+                _hook("pre-create", size=10, auth=f"ApiKey {raw}"),
+                "wrong-internal-token",
+            )
+            return unknown_key, missing, tampered, bad_internal
+
+    unknown_key, missing, tampered, bad_internal = asyncio.run(scenario())
+    for resp in (unknown_key, missing, tampered):
+        assert _rejection(resp)["code"] == "unauthorized"
+    assert bad_internal.status_code == 401
+    assert bad_internal.json()["error"]["code"] == "unauthorized"
+    assert _last_used(rw, key_id) is None
+    assert rw.execute("SELECT count(*) FROM upload_sessions").fetchone()[0] == 0
+
+
+def test_pre_create_api_key_insufficient_scope_does_not_update_last_used(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+) -> None:
+    key_id, raw = _insert_api_key(rw, user_id, "files:read")
+
+    async def call() -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(
+                client,
+                _hook("pre-create", size=10, auth=f"ApiKey {raw}"),
+                token,
+            )
+
+    resp = asyncio.run(call())
+    assert _rejection(resp)["code"] == "forbidden"
+    assert _last_used(rw, key_id) is None
+    assert rw.execute("SELECT count(*) FROM upload_sessions").fetchone()[0] == 0
+
+
+def test_pre_create_api_key_parallel_requests_update_safely(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+) -> None:
+    from app.auth.authorization import ApiKeyUsageTracker
+
+    key_id, raw = _insert_api_key(rw, user_id, "files:write")
+    old = datetime.now(UTC) - timedelta(days=1)
+    rw.execute("UPDATE api_keys SET last_used_at = %s WHERE id = %s", (old, key_id))
+    app.state.api_key_usage_tracker = ApiKeyUsageTracker(interval_s=0)  # type: ignore[attr-defined]
+
+    barrier = threading.Barrier(5, timeout=30)
+    results: list[tuple[int, bool]] = []
+    errors: list[Exception] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        try:
+            barrier.wait()
+
+            async def scenario() -> httpx.Response:
+                async with _client(app) as client:
+                    return await _call(
+                        client,
+                        _hook("pre-create", size=10, auth=f"ApiKey {raw}"),
+                        token,
+                    )
+
+            resp = asyncio.run(scenario())
+            with lock:
+                results.append((resp.status_code, bool(resp.json().get("RejectUpload", False))))
+        except Exception as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(5)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(t.is_alive() for t in threads), "deadlock in parallel pre-create"
+    assert not errors, errors
+    assert len(results) == 5
+    assert all(status == 200 and not rejected for status, rejected in results)
+    updated = _last_used(rw, key_id)
+    assert updated is not None and updated > old
+    assert rw.execute("SELECT count(*) FROM upload_sessions").fetchone()[0] == 5

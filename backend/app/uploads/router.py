@@ -20,13 +20,13 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.auth.authorization import FILES_WRITE, FilesReadPrincipal, enforce_access
-from app.auth.service import (
-    AuthError,
-    JwtKeyring,
-    authenticate,
-    verify_internal_token,
+from app.auth.authorization import (
+    FILES_WRITE,
+    FilesReadPrincipal,
+    get_usage_tracker,
+    resolve_principal,
 )
+from app.auth.service import AuthError, JwtKeyring, verify_internal_token
 from app.core.errors import _envelope
 from app.uploads.schemas import TusHookRequest, TusHookResponse, UploadStatusResponse
 from app.uploads.service import UploadNotFound, UploadService, _error_body, _fail
@@ -56,8 +56,13 @@ def build_uploads_router() -> APIRouter:
                     if keyring is None:
                         return _fail(503, "service_unavailable", "Authentication is not configured")
                     try:
-                        principal = authenticate(session, authorization, keyring=keyring)
-                        enforce_access(principal, FILES_WRITE)
+                        principal = resolve_principal(
+                            session,
+                            authorization,
+                            keyring=keyring,
+                            policy=FILES_WRITE,
+                            tracker=get_usage_tracker(state),
+                        )
                     except AuthError as exc:
                         return TusHookResponse(
                             RejectUpload=True,

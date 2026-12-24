@@ -24,9 +24,15 @@
 - **Документация:** DECISIONS.md D-046 (+ журнал), SECURITY §7, API_SPEC §4.1 (уточнения без изменения полей), IMPLEMENTATION_PLAN (5.2), TESTING §2.3/§7, CHANGELOG; версия 0.5.2.
 - **Границы:** миграций нет (схема `api_keys` из 0001 достаточна); D-043/D-044/D-045 не изменялись; подэтапы 5.3+ (Users Admin, File Manager, Audit Manager, Admin API) не затронуты.
 
+### Fixed — замечания независимого аудита PR #6 (2026-12-24)
+- **tus pre-create и `last_used_at`:** `POST /internal/tus` pre-create больше не обходит общий механизм — используется единый sync-путь `resolve_principal()` (`authenticate` → `enforce_access(FILES_WRITE)` → `touch_api_key_last_used()`) с тем же `ApiKeyUsageTracker` (throttle 60 с) и условным SQL UPDATE; при невалидной аутентификации или недостаточном scope `last_used_at` не обновляется; X-Internal-Token и tus-обработка ошибок сохранены.
+- **Unicode control characters в имени API Key:** `_validate_create()` проверяет `unicodedata.category(ch) == "Cc"` по исходному имени до trim — блокируются все C0, DEL (U+007F) и C1 (включая U+0085, U+009F), включая ведущие/завершающие; обычный Unicode-текст и trim пробелов сохранены; границы длины 1..100 после trim без изменений.
+- **Тесты:** unit +4 (`test_api_keys_unit.py`: Cc/DEL/U+0085/U+009F, валидный Unicode, trim, границы длины) → **208**; integration PG17 +5 (4 сценария tus pre-create с API Key: успешное обновление, throttle 60 с, invalid auth/scope не обновляют, 5 параллельных запросов с `interval_s=0`; +1 API-тест Unicode Cc/валидный Unicode/trim/100-101) → **160**.
+- **Документация:** API_SPEC §4.1 (уточнение «все Unicode Cc»), SECURITY §7 (общий путь для tus pre-create), TESTING счётчики/описание, CHANGELOG.
+
 ### Verified (фактически выполнено локально 2026-12-24)
-- backend unit **204/204** ✓; ruff ✓; format ✓; mypy strict (78 файлов) ✓.
-- DB+Redis (реальные PG17): `make test-db` **155/155** ✓ (+10 API keys/authz).
+- backend unit **208/208** ✓; ruff ✓; format ✓; mypy strict (78 файлов) ✓.
+- DB+Redis (реальные PG17): `make test-db` **160/160** ✓ (+10 API keys/authz, +5 audit fixes).
 - coverage: storage ≥85%, backend суммарно **91%** (≥80) ✓; auth-модули 93–98% ✓.
 
 ## [0.5.1] - 2026-12-24

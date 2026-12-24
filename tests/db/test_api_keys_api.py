@@ -358,6 +358,60 @@ def _create_raw_body(app: object, token: str, raw: str) -> httpx.Response:
     return asyncio.run(scenario())
 
 
+def test_create_name_unicode_controls_and_boundaries(
+    api_app: object, rw: psycopg.Connection
+) -> None:
+    user = _create_user(rw)
+    token = _token_sync(api_app, user)
+
+    bad_names = [
+        f"bad{ch}name"
+        for ch in (
+            "\x00",
+            "\x01",
+            "\x09",
+            "\x0a",
+            "\x1f",
+            "\x7f",
+            "\x80",
+            "\x85",
+            "\x9f",
+        )
+    ] + ["trailing\x85", "trailing\x9f", "tab\tname", "line\nname"]
+    for index, name in enumerate(bad_names):
+        resp = _create_key_sync(api_app, token, name=name, scopes=["files:read"])
+        assert resp.status_code == 400, (index, repr(name), resp.text)
+        assert resp.json()["error"]["code"] == "validation_error"
+        assert resp.json()["error"].get("details") == {"field": "name"}
+
+    unicode_name = "Ключ API — テスト 🔑 café e\u0301"
+    valid = _create_key_sync(api_app, token, name=unicode_name, scopes=["files:read"])
+    assert valid.status_code == 201, valid.text
+    assert valid.json()["name"] == unicode_name
+
+    trimmed = _create_key_sync(api_app, token, name="  trimmed key  ", scopes=["files:read"])
+    assert trimmed.status_code == 201 and trimmed.json()["name"] == "trimmed key"
+
+    boundary_ok = _create_key_sync(api_app, token, name="n" * 100, scopes=["files:read"])
+    assert boundary_ok.status_code == 201
+    boundary_bad = _create_key_sync(api_app, token, name="n" * 101, scopes=["files:read"])
+    assert boundary_bad.status_code == 400
+    assert boundary_bad.json()["error"]["code"] == "validation_error"
+
+    names = [item["name"] for item in asyncio.run(_list_keys(api_app, token))]
+    assert unicode_name in names and "trimmed key" in names and "n" * 100 in names
+    assert len(names) == 3  # rejected names never created rows
+
+
+async def _list_keys(app: object, token: str) -> list[dict[str, object]]:
+    async with _client(app) as client:
+        resp = await client.get(
+            "/api/v1/auth/api-keys", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert resp.status_code == 200
+        return list(resp.json()["items"])
+
+
 def test_api_keys_endpoints_reject_api_key_credentials(
     api_app: object, rw: psycopg.Connection
 ) -> None:

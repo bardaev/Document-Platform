@@ -1,18 +1,21 @@
-"""Minimal upload authentication (stage 4, D-044) — compatible with stage 5.
+"""Auth verification core (D-006/D-045, SECURITY.md §5/§7).
 
-Verifies `Authorization: Bearer <JWT HS256>` (D-006, SECURITY.md §5) and
-`Authorization: ApiKey dpk_...` (SECURITY.md §7). Login/registration/refresh
-flows belong to stage 5 and are NOT implemented here. The user identity comes
-ONLY from the verified credential — never from client-supplied metadata.
+Verifies `Authorization: Bearer <JWT HS256>` and `Authorization: ApiKey
+dpk_...`. The user identity comes ONLY from the verified credential. Secrets
+are read from secret files at startup; values are never logged and never
+included in error messages. Secret comparison is constant-time.
 
-Secrets are read from secret files at startup; values are never logged and
-never included in error messages. Secret comparison is constant-time.
+JWT key rotation (D-045): the `kid` header/claim selects the verification key;
+the current key signs, an optional previous key verifies only for the grace
+window. Unknown/missing/mismatched kid is rejected. Tokens issued before the
+user's last password change (iat < password_changed_at) are rejected.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -23,10 +26,17 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.auth.models import ApiKey, User
+from app.core.config import Settings
 from app.core.secrets import SecretError, read_secret_file
 
 MIN_JWT_SECRET_BYTES = 32  # >= 256 bit (SECURITY.md §5)
 API_KEY_PREFIX = "dpk_"
+JWT_ALGORITHM = "HS256"
+
+# Brute-force policy (SECURITY.md §10, D-045).
+MAX_FAILED_ATTEMPTS = 5
+LOCKOUT_BASE_SECONDS = 15 * 60
+LOCKOUT_MAX_SECONDS = 24 * 3600
 
 
 class AuthError(Exception):
@@ -45,19 +55,75 @@ class Principal:
     scopes: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class JwtKeyring:
+    """Current (signing) key plus optional previous key for verification only."""
+
+    current_kid: str
+    current_secret: str
+    previous_kid: str | None = None
+    previous_secret: str | None = None
+
+    def signing_key(self) -> tuple[str, str]:
+        return self.current_kid, self.current_secret
+
+    def verification_key(self, kid: object) -> str | None:
+        if not isinstance(kid, str) or not kid:
+            return None
+        if kid == self.current_kid:
+            return self.current_secret
+        if self.previous_kid and self.previous_secret and kid == self.previous_kid:
+            return self.previous_secret
+        return None
+
+
+def _load_secret(path: Path, *, label: str) -> str:
+    secret = read_secret_file(path)
+    if len(secret.encode("utf-8")) < MIN_JWT_SECRET_BYTES:
+        raise SecretError(f"{label} must be at least 256 bits")
+    return secret
+
+
 def load_jwt_secret(path: Path | None) -> str:
     if path is None:
         raise SecretError("jwt secret file not configured")
-    secret = read_secret_file(path)
-    if len(secret.encode("utf-8")) < MIN_JWT_SECRET_BYTES:
-        raise SecretError("jwt secret must be at least 256 bits")
-    return secret
+    return _load_secret(path, label="jwt secret")
+
+
+def load_jwt_keyring(settings: Settings) -> JwtKeyring:
+    """Build the keyring from Settings secret files (D-045).
+
+    Previous key requires BOTH its kid and secret file; misconfiguration is a
+    hard error (fail-closed: the keyring is not created at all).
+    """
+    current_secret = load_jwt_secret(settings.jwt_secret_file)
+    previous_kid = settings.jwt_previous_kid
+    previous_secret_file = settings.jwt_previous_secret_file
+    previous_secret: str | None = None
+    if previous_kid is not None or previous_secret_file is not None:
+        if previous_kid is None or previous_secret_file is None:
+            raise SecretError("previous JWT key requires both kid and secret file")
+        if previous_kid == settings.jwt_kid:
+            raise SecretError("previous JWT kid must differ from the current kid")
+        previous_secret = _load_secret(previous_secret_file, label="previous jwt secret")
+    return JwtKeyring(
+        current_kid=settings.jwt_kid,
+        current_secret=current_secret,
+        previous_kid=previous_kid,
+        previous_secret=previous_secret,
+    )
 
 
 def verify_internal_token(provided: str | None, expected: str) -> bool:
     if not provided:
         return False
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def lockout_seconds(failed_attempts: int) -> int:
+    """15 min × 2^(n-5), capped at 24 h (SECURITY.md §10)."""
+    exponent = max(0, min(failed_attempts - MAX_FAILED_ATTEMPTS, 16))
+    return min(LOCKOUT_BASE_SECONDS * (1 << exponent), LOCKOUT_MAX_SECONDS)
 
 
 def _active_user(session: Session, user_id: uuid.UUID) -> User:
@@ -69,17 +135,30 @@ def _active_user(session: Session, user_id: uuid.UUID) -> User:
     return user
 
 
-def _verify_jwt(session: Session, token: str, secret: str) -> Principal:
+def _verify_jwt(session: Session, token: str, keyring: JwtKeyring) -> Principal:
     try:
+        header = jwt.get_unverified_header(token)
+    except jwt.PyJWTError:
+        raise AuthError("Invalid credentials") from None
+    kid = header.get("kid")
+    secret = keyring.verification_key(kid)
+    if secret is None:
+        # Unknown or missing kid: reject, never guess a key.
+        raise AuthError("Invalid credentials")
+    try:
+        # Algorithm is fixed server-side, never taken from the token header.
         claims = jwt.decode(
             token,
             secret,
-            algorithms=["HS256"],
-            options={"require": ["exp", "iat", "sub"]},
+            algorithms=[JWT_ALGORITHM],
+            # iat may be up to +1s (ceil of password_changed_at, D-045);
+            # PyJWT's future-iat check is replaced by the explicit
+            # password_changed_at rule below. exp stays verified by PyJWT.
+            options={"require": ["exp", "iat", "sub"], "verify_iat": False},
         )
     except jwt.PyJWTError:
         raise AuthError("Invalid credentials") from None
-    if claims.get("typ") != "access":
+    if claims.get("typ") != "access" or claims.get("kid") != kid:
         raise AuthError("Invalid credentials")
     claim_role = claims.get("role")
     if claim_role not in ("admin", "user"):
@@ -93,6 +172,14 @@ def _verify_jwt(session: Session, token: str, secret: str) -> Principal:
     # The DB is the source of truth: a token issued for another role (stale
     # after demotion/promotion) must not be honored — reject, never upgrade.
     if user.role != claim_role:
+        raise AuthError("Invalid credentials")
+    try:
+        iat = float(claims["iat"])
+    except (TypeError, ValueError):
+        raise AuthError("Invalid credentials") from None
+    changed = user.password_changed_at
+    if changed is not None and iat < changed.timestamp():
+        # Token predates the last password change (D-045): invalid.
         raise AuthError("Invalid credentials")
     return Principal(user_id=user.id, role=user.role, kind="jwt")
 
@@ -120,7 +207,7 @@ def authenticate(
     session: Session,
     authorization: str | None,
     *,
-    jwt_secret: str,
+    keyring: JwtKeyring,
     required_scope: str | None = None,
 ) -> Principal:
     """Resolve the principal from the Authorization header or raise AuthError."""
@@ -131,25 +218,38 @@ def authenticate(
         raise AuthError("Invalid credentials")
     scheme, value = parts[0], parts[1].strip()
     if scheme.lower() == "bearer":
-        return _verify_jwt(session, value, jwt_secret)
+        return _verify_jwt(session, value, keyring)
     if scheme.lower() == "apikey":
         return _verify_api_key(session, value, required_scope)
     raise AuthError("Invalid credentials")
 
 
-def mint_access_token(user: User, secret: str, *, ttl_minutes: int = 15) -> str:
-    """Stage-4 stopgap issuance (CLI, admin tooling) until stage 5 login flow.
+def mint_access_token(
+    user: User,
+    keyring: JwtKeyring,
+    *,
+    ttl_minutes: int = 15,
+    now: datetime | None = None,
+) -> str:
+    """Issue an access JWT signed with the current key (kid in header+claims).
 
-    Claims follow D-006/SECURITY.md §5 exactly so stage 5 tokens verify here
-    and these tokens verify in stage 5.
+    `iat` is never earlier than ceil(password_changed_at), so a token minted
+    right after a password change is accepted by the iat rule (D-045).
     """
-    now = datetime.now(UTC)
+    current = now or datetime.now(UTC)
+    changed = getattr(user, "password_changed_at", None)
+    iat = int(current.timestamp())
+    if changed is not None:
+        iat = max(iat, math.ceil(changed.timestamp()))
+    exp = iat + ttl_minutes * 60
+    kid, secret = keyring.signing_key()
     claims = {
         "sub": str(user.id),
         "role": user.role,
-        "iat": int(now.timestamp()),
-        "exp": int(now.timestamp()) + ttl_minutes * 60,
+        "iat": iat,
+        "exp": exp,
         "jti": str(uuid.uuid4()),
         "typ": "access",
+        "kid": kid,
     }
-    return jwt.encode(claims, secret, algorithm="HS256")
+    return jwt.encode(claims, secret, algorithm=JWT_ALGORITHM, headers={"kid": kid})

@@ -81,11 +81,18 @@ services:
       DP_JWT_SECRET_FILE: /run/secrets/jwt_secret
       DP_INTERNAL_HOOK_TOKEN_FILE: /run/secrets/internal_hook_token
       DP_UPLOAD_MAX_SIZE: ${DP_UPLOAD_MAX_SIZE:-5368709120}
+      # Stage 5.1 (D-045): JWT keyring kid + cookie Secure flag + WS-ticket Redis.
+      DP_JWT_KID: ${DP_JWT_KID:-v1}
+      DP_COOKIE_SECURE: ${DP_COOKIE_SECURE:-true}
+      DP_REDIS_HOST: redis
+      DP_REDIS_PORT: "6379"
+      DP_REDIS_PASSWORD_FILE: /run/secrets/redis_password
     secrets:
       - app_rw_password
       - app_migrator_password
       - jwt_secret
       - internal_hook_token
+      - redis_password
     volumes:
       # API access matrix (STORAGE.md §1, D-044): staging/uploads is rw for api
       # (promote consumes the handoff source; cleanup removes expired files);

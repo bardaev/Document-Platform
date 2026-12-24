@@ -21,6 +21,8 @@ services:
       DP_ENVIRONMENT: test
       DP_LOG_LEVEL: INFO
       DP_DB_NAME: document_platform_test
+      # Test profile is plain-http; Secure cookies would not round-trip.
+      DP_COOKIE_SECURE: "false"
     secrets:
       - app_rw_password
       - app_migrator_password
@@ -28,6 +30,7 @@ services:
       - backup_password
       - jwt_secret
       - internal_hook_token
+      - redis_password
     volumes:
       # Stage 3 storage tests WRITE (promote/seal/quarantine/work): rw in the
       # isolated test profile only; dev/prod api mounts follow the ro matrix.

@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "Document Platform"
-    version: str = "0.4.0"
+    version: str = "0.5.0"
     environment: Environment = "dev"
     log_level: str = "INFO"
     storage_root: Path = Path("/srv/document-platform")
@@ -70,6 +70,24 @@ class Settings(BaseSettings):
     internal_hook_token_file: Path | None = None
     upload_max_size: int = Field(default=5368709120, ge=1)  # 5 GiB
     upload_hook_timeout_s: int = Field(default=120, ge=1, le=3600)
+
+    # Stage 5.1 auth core (D-045). JWT keyring: current key signs, optional
+    # previous key verifies only (rotation grace, SECURITY.md §5).
+    jwt_kid: str = Field(default="v1", pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    jwt_previous_kid: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    jwt_previous_secret_file: Path | None = None
+    auth_access_ttl_minutes: int = Field(default=15, ge=1, le=60)
+    auth_refresh_ttl_days: int = Field(default=30, ge=1, le=180)
+    auth_ws_ticket_ttl_s: int = Field(default=30, ge=1, le=300)
+    # Refresh cookie: Secure by default; dev/test may disable for plain HTTP.
+    cookie_secure: bool = True
+
+    # Stage 5.1 WS-ticket store: Redis (existing compose service, D-045).
+    # Used ONLY for one-time WS/SSE tickets; fail-closed 503 when unavailable.
+    redis_host: str = "redis"
+    redis_port: int = Field(default=6379, ge=1, le=65535)
+    redis_password_file: Path | None = None
+    redis_timeout_s: float = Field(default=2.0, gt=0, le=30)
 
     @field_validator("log_level")
     @classmethod

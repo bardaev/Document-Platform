@@ -75,8 +75,9 @@ def user_id(rw: psycopg.Connection | None) -> str:
     if rw is None:
         pytest.skip("host mode uses the pre-bootstrapped admin")
     row = rw.execute(
-        "INSERT INTO users (username, password_hash, role) "
-        "VALUES (%s, '$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$hash', 'user') RETURNING id",
+        "INSERT INTO users (username, password_hash, role, password_changed_at) "
+        "VALUES (%s, '$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$hash', 'user', "
+        "now() - interval '1 hour') RETURNING id",
         (f"tus-{uuid.uuid4().hex[:8]}",),
     ).fetchone()
     return str(row[0])
@@ -85,14 +86,15 @@ def user_id(rw: psycopg.Connection | None) -> str:
 @pytest.fixture
 def auth(rw: psycopg.Connection | None, user_id: str, jwt_secret: str) -> str:
     from app.auth.models import User
-    from app.auth.service import mint_access_token
+    from app.auth.service import JwtKeyring, mint_access_token
 
     role = "user"
     if rw is not None:
         row = rw.execute("SELECT role FROM users WHERE id = %s", (user_id,)).fetchone()
         role = row[0]
     user = User(id=uuid.UUID(user_id), username="u", password_hash="x", role=role, is_active=True)
-    return f"Bearer {mint_access_token(user, jwt_secret, ttl_minutes=60)}"
+    keyring = JwtKeyring(current_kid="v1", current_secret=jwt_secret)
+    return f"Bearer {mint_access_token(user, keyring, ttl_minutes=60)}"
 
 
 @pytest.fixture

@@ -29,6 +29,7 @@ services:
       - app_ro_password
       - backup_password
       - jwt_secret
+      - jwt_secret_previous
       - internal_hook_token
       - redis_password
     volumes:

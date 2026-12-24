@@ -36,6 +36,17 @@ generate_file backup_password 32
 # Stage 4 (D-044): JWT HS256 signing secret (>=256 bit) and tusd hook token.
 generate_file jwt_secret 48
 generate_file internal_hook_token 32
+# Stage 5.1 (D-045): previous JWT key for rotation grace. Compose mounts the
+# file ALWAYS; an empty placeholder means "rotation inactive" and is ignored
+# by the app unless DP_JWT_PREVIOUS_KID points at it. See DEPLOYMENT.md §8.
+jwt_prev="$SECRETS_DIR/jwt_secret_previous"
+if [[ -e "$jwt_prev" ]]; then
+  log "exists, kept: jwt_secret_previous"
+else
+  (umask 077; : > "$jwt_prev")
+  chmod 600 "$jwt_prev"
+  log "created placeholder (empty): jwt_secret_previous"
+fi
 
 # Derived Caddy env-file (stage 4, D-044): Caddy injects X-Internal-Token into
 # tus requests. Caddy runs with cap_drop ALL (no DAC_OVERRIDE), so it cannot

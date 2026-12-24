@@ -197,7 +197,7 @@ secrets-init: ## Generate LOCAL DEV secrets in deploy/secrets (idempotent, chmod
 	bash deploy/scripts/secrets-init.sh
 
 secrets-check: ## Scan the repository for leaked secrets (gitleaks, pinned image)
-	docker run --rm -v "$(CURDIR):/repo:ro" $(GITLEAKS_IMAGE) detect --source=/repo --no-banner --redact --exit-code=1
+	docker run --rm -v "$(CURDIR):/repo:ro" $(GITLEAKS_IMAGE) detect --source=/repo --config=/repo/.gitleaks.toml --no-banner --redact --exit-code=1
 
 storage-init: ## Prepare /srv/document-platform (REQUIRES SUDO, explicit run)
 	sudo bash deploy/scripts/prepare-storage.sh

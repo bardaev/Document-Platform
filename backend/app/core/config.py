@@ -89,6 +89,14 @@ class Settings(BaseSettings):
     redis_password_file: Path | None = None
     redis_timeout_s: float = Field(default=2.0, gt=0, le=30)
 
+    @field_validator("jwt_previous_kid", "jwt_previous_secret_file", mode="before")
+    @classmethod
+    def _empty_to_none(cls, value: object) -> object:
+        # Compose passes an empty DP_JWT_PREVIOUS_KID when rotation is inactive.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("log_level")
     @classmethod
     def _validate_log_level(cls, value: str) -> str:

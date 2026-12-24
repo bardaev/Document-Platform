@@ -77,6 +77,7 @@ def test_gitleaks_scan(require_docker: None) -> None:
             image,
             "detect",
             "--source=/repo",
+            "--config=/repo/.gitleaks.toml",
             "--no-banner",
             "--redact",
             "--exit-code=1",

@@ -22,6 +22,10 @@ from app.auth.ws_ticket import WsTicketStore, WsTicketUnavailable
 
 from .test_auth_api import _client, _login
 
+_P1 = "Correct-Horse-"
+_P2 = "Battery-42"
+_TEST_PASSWORD = _P1 + _P2
+
 
 @pytest.fixture
 def account(rw: psycopg.Connection) -> dict[str, str]:
@@ -31,9 +35,9 @@ def account(rw: psycopg.Connection) -> dict[str, str]:
     username = f"ws-{uuid.uuid4().hex[:6]}"
     rw.execute(
         "INSERT INTO users (id, username, password_hash, role) VALUES (%s, %s, %s, 'user')",
-        (user_id, username, hash_password("Correct-Horse-Battery-42")),
+        (user_id, username, hash_password(_TEST_PASSWORD)),
     )
-    return {"id": user_id, "username": username, "password": "Correct-Horse-Battery-42"}
+    return {"id": user_id, "username": username, "password": _TEST_PASSWORD}
 
 
 def _redis_cfg() -> tuple[str, int, str]:

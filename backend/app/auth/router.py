@@ -69,37 +69,76 @@ def _client_meta(request: Request) -> flows.RequestMeta:
     return flows.RequestMeta(ip=ip, user_agent=user_agent, request_id=request_id)
 
 
-def _origin_allowed(request: Request, session: Session) -> bool:
-    origin = request.headers.get("origin") or request.headers.get("referer")
-    if not origin:
-        # Non-browser clients: CSRF header requirement still applies where
-        # mandated; there is no ambient cookie authority to abuse here.
-        return True
+Origin = tuple[str, str, int]  # (scheme, hostname, effective port)
+
+
+def _normalize_origin(value: str) -> Origin | None:
+    """Parse a URL/origin into (scheme, hostname, effective port) or None.
+
+    Only http/https; effective port defaults to 443/80. Invalid URLs, empty
+    hosts and non-numeric ports return None (fail-closed).
+    """
     try:
-        parsed = urlsplit(origin)
+        parsed = urlsplit(value)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            return None
+        hostname = parsed.hostname
+        if not hostname:
+            return None
+        port = parsed.port
     except ValueError:
-        return False
-    if not parsed.hostname:
-        return False
-    host_header = (request.headers.get("host") or "").strip().lower()
-    same_origin_host = host_header.split(":")[0]
-    if parsed.hostname.lower() == same_origin_host:
-        return True
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, hostname.lower(), port
+
+
+def _request_origin(request: Request) -> Origin | None:
+    """Origin of this request: forwarded scheme (Caddy) + Host header."""
+    forwarded = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = forwarded if forwarded in ("http", "https") else request.url.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    host_header = (request.headers.get("host") or "").strip()
+    if not host_header or "/" in host_header or "@" in host_header:
+        return None
+    parsed = _normalize_origin(f"{scheme}://{host_header}")
+    return parsed
+
+
+def _allowed_origins(session: Session) -> list[str]:
     allowed = get_setting(session, "security.cors.allowed_origins", []) or []
-    for entry in allowed:
-        try:
-            allowed_host = urlsplit(str(entry)).hostname
-        except ValueError:
-            continue
-        if allowed_host and allowed_host.lower() == parsed.hostname.lower():
-            return True
-    return False
+    return [str(entry) for entry in allowed]
+
+
+def _origin_allowed(request: Request, allowed_origins: list[str]) -> bool:
+    """CSRF origin check (D-045, SECURITY §12) on FULL normalized origins.
+
+    Compares scheme + hostname + effective port. When Origin/Referer is
+    present it must equal this request's own origin or an exact allowlist
+    origin (scheme+host+port); a different scheme or port never matches.
+    Absent Origin+Referer is treated as a non-browser client (the CSRF
+    header requirement still applies where mandated).
+    """
+    origin_header = request.headers.get("origin") or request.headers.get("referer")
+    if not origin_header:
+        return True
+    origin = _normalize_origin(origin_header)
+    if origin is None:
+        return False
+    request_origin = _request_origin(request)
+    if request_origin is None:
+        return False
+    if origin == request_origin:
+        return True
+    return any(_normalize_origin(entry) == origin for entry in allowed_origins)
 
 
 def _csrf_error(request: Request, session: Session, *, require_header: bool) -> JSONResponse | None:
     if require_header and (request.headers.get(CSRF_HEADER) or "").strip() != CSRF_VALUE:
         return _envelope(403, "forbidden", "Missing or invalid CSRF header")
-    if not _origin_allowed(request, session):
+    if not _origin_allowed(request, _allowed_origins(session)):
         return _envelope(403, "forbidden", "Origin not allowed")
     return None
 

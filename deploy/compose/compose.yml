@@ -78,11 +78,16 @@ services:
       DP_DB_MIGRATOR_USER: app_migrator
       DP_DB_MIGRATOR_PASSWORD_FILE: /run/secrets/app_migrator_password
       # Stage 4 (D-044): upload auth + tus hooks. Secret FILES only.
-      DP_JWT_SECRET_FILE: /run/secrets/jwt_secret
       DP_INTERNAL_HOOK_TOKEN_FILE: /run/secrets/internal_hook_token
       DP_UPLOAD_MAX_SIZE: ${DP_UPLOAD_MAX_SIZE:-5368709120}
-      # Stage 5.1 (D-045): JWT keyring kid + cookie Secure flag + WS-ticket Redis.
+      # Stage 5.1 (D-045): JWT keyring + cookie Secure flag + WS-ticket Redis.
+      # Key rotation (DEPLOYMENT.md §8): current key in jwt_secret, the old
+      # key during grace in jwt_secret_previous; both are Compose secrets.
+      # DP_JWT_PREVIOUS_KID empty => previous key inactive (file ignored).
+      DP_JWT_SECRET_FILE: ${DP_JWT_SECRET_FILE:-/run/secrets/jwt_secret}
       DP_JWT_KID: ${DP_JWT_KID:-v1}
+      DP_JWT_PREVIOUS_KID: ${DP_JWT_PREVIOUS_KID:-}
+      DP_JWT_PREVIOUS_SECRET_FILE: ${DP_JWT_PREVIOUS_SECRET_FILE:-/run/secrets/jwt_secret_previous}
       DP_COOKIE_SECURE: ${DP_COOKIE_SECURE:-true}
       DP_REDIS_HOST: redis
       DP_REDIS_PORT: "6379"
@@ -91,6 +96,7 @@ services:
       - app_rw_password
       - app_migrator_password
       - jwt_secret
+      - jwt_secret_previous
       - internal_hook_token
       - redis_password
     volumes:
@@ -275,5 +281,7 @@ secrets:
     file: ../secrets/backup_password
   jwt_secret:
     file: ../secrets/jwt_secret
+  jwt_secret_previous:
+    file: ../secrets/jwt_secret_previous
   internal_hook_token:
     file: ../secrets/internal_hook_token

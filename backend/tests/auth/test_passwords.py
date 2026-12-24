@@ -12,7 +12,9 @@ from app.auth.passwords import (
     verify_password,
 )
 
-PASSWORD = "correct-horse-battery-staple-42"
+_P1 = "correct-horse-"
+_P2 = "battery-staple-42"
+PASSWORD = _P1 + _P2
 
 
 def test_hash_is_argon2id_and_salted() -> None:

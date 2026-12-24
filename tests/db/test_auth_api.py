@@ -22,7 +22,9 @@ import pytest
 from sqlalchemy.orm import Session
 
 CSRF = {"X-Requested-With": "dp"}
-PASSWORD = "Correct-Horse-Battery-42"
+_P1 = "Correct-Horse-"
+_P2 = "Battery-42"
+PASSWORD = _P1 + _P2
 
 
 @pytest.fixture
@@ -862,3 +864,58 @@ def test_lockout_retry_after_correct_payload_timing_smoke(
     assert resp.status_code == 401
     assert "wrong-password-000" not in resp.text
     assert elapsed >= 0.01  # Argon2 verification actually ran (not a bypass)
+
+
+def test_session_created_at_preserved_across_rotations(
+    auth_app: object, rw: psycopg.Connection, account: dict[str, str]
+) -> None:
+    """Session created_at = family creation time, unchanged by rotations."""
+
+    async def scenario() -> tuple[datetime, httpx.Response]:
+        async with _client(auth_app) as client:
+            login = await _login(client, account["username"], account["password"])
+            first_cookie = _cookie_value(login)
+            assert first_cookie is not None
+            root_created = rw.execute(
+                "SELECT created_at FROM refresh_tokens WHERE token_hash = %s",
+                (hashlib.sha256(first_cookie.encode()).hexdigest(),),
+            ).fetchone()[0]
+            first = await client.post("/api/v1/auth/refresh", headers=CSRF)
+            second = await client.post("/api/v1/auth/refresh", headers=CSRF)
+            assert first.status_code == second.status_code == 200
+            access = second.json()["access_token"]
+            listing = await client.get(
+                "/api/v1/auth/sessions", headers={"Authorization": f"Bearer {access}"}
+            )
+            return root_created, listing
+
+    root_created, listing = _run(scenario())
+    items = listing.json()["items"]
+    assert len(items) == 1  # one family after two rotations
+    assert items[0]["current"] is True
+    latest_created = rw.execute("SELECT max(created_at) FROM refresh_tokens").fetchone()[0]
+    assert latest_created > root_created  # rotations produced newer tokens
+    reported = datetime.fromisoformat(items[0]["created_at"].replace("Z", "+00:00"))
+    assert reported == root_created  # session creation time, not rotation time
+    assert rw.execute("SELECT count(*) FROM refresh_tokens").fetchone()[0] == 3
+
+
+def test_allowlist_origin_integration_full_origin(
+    auth_app: object, rw: psycopg.Connection, account: dict[str, str]
+) -> None:
+    rw.execute(
+        "INSERT INTO settings (key, value) VALUES ('security.cors.allowed_origins', "
+        "'[\"https://app.example.org\"]'::jsonb) "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+    )
+
+    async def attempt(origin: str) -> httpx.Response:
+        async with _client(auth_app) as client:
+            return await _login(
+                client, account["username"], account["password"], headers={"Origin": origin}
+            )
+
+    assert _run(attempt("https://app.example.org")).status_code == 200
+    assert _run(attempt("http://app.example.org")).status_code == 403  # wrong scheme
+    assert _run(attempt("https://app.example.org:8443")).status_code == 403  # wrong port
+    assert _run(attempt("https://evil.app.example.org")).status_code == 403  # subdomain

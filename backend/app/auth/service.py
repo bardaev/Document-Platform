@@ -93,19 +93,23 @@ def load_jwt_secret(path: Path | None) -> str:
 def load_jwt_keyring(settings: Settings) -> JwtKeyring:
     """Build the keyring from Settings secret files (D-045).
 
-    Previous key requires BOTH its kid and secret file; misconfiguration is a
-    hard error (fail-closed: the keyring is not created at all).
+    Rotation is driven by DP_JWT_PREVIOUS_KID: when it is unset/empty the
+    previous key is INACTIVE and its secret file is ignored (Compose always
+    mounts the placeholder jwt_secret_previous file). When the previous kid
+    is set, its secret file must exist and be valid (fail-closed). The
+    previous kid must differ from the current one.
     """
     current_secret = load_jwt_secret(settings.jwt_secret_file)
     previous_kid = settings.jwt_previous_kid
-    previous_secret_file = settings.jwt_previous_secret_file
     previous_secret: str | None = None
-    if previous_kid is not None or previous_secret_file is not None:
-        if previous_kid is None or previous_secret_file is None:
-            raise SecretError("previous JWT key requires both kid and secret file")
+    if previous_kid is not None:
+        if settings.jwt_previous_secret_file is None:
+            raise SecretError("previous JWT key requires DP_JWT_PREVIOUS_SECRET_FILE")
         if previous_kid == settings.jwt_kid:
             raise SecretError("previous JWT kid must differ from the current kid")
-        previous_secret = _load_secret(previous_secret_file, label="previous jwt secret")
+        previous_secret = _load_secret(
+            settings.jwt_previous_secret_file, label="previous jwt secret"
+        )
     return JwtKeyring(
         current_kid=settings.jwt_kid,
         current_secret=current_secret,
@@ -154,12 +158,17 @@ def _verify_jwt(session: Session, token: str, keyring: JwtKeyring) -> Principal:
             # iat may be up to +1s (ceil of password_changed_at, D-045);
             # PyJWT's future-iat check is replaced by the explicit
             # password_changed_at rule below. exp stays verified by PyJWT.
-            options={"require": ["exp", "iat", "sub"], "verify_iat": False},
+            options={"require": ["exp", "iat", "sub", "jti"], "verify_iat": False},
         )
     except jwt.PyJWTError:
         raise AuthError("Invalid credentials") from None
     if claims.get("typ") != "access" or claims.get("kid") != kid:
         raise AuthError("Invalid credentials")
+    try:
+        # jti is mandatory and must be a valid UUID (minted per token).
+        uuid.UUID(str(claims.get("jti")))
+    except (ValueError, TypeError, AttributeError):
+        raise AuthError("Invalid credentials") from None
     claim_role = claims.get("role")
     if claim_role not in ("admin", "user"):
         # role is mandatory; a token without a valid role claim is rejected.

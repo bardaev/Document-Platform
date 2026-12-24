@@ -12,6 +12,26 @@
 ### Planned
 - Этапы 5–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.5.1] - 2026-12-24
+
+### Fixed — ЭТАП 5.1: замечания независимой проверки (ветка `stage/5.1-authentication-core`, D-045 без изменений)
+- **Ротация JWT через Compose secrets (DEPLOYMENT §8):** api получает оба ключа как Compose secrets — `jwt_secret` и `jwt_secret_previous` (placeholder создаёт secrets-init; check-env допускает пустой placeholder); env `DP_JWT_SECRET_FILE`, `DP_JWT_KID`, `DP_JWT_PREVIOUS_KID` (пусто = previous неактивен; пустой файл игнорируется), `DP_JWT_PREVIOUS_SECRET_FILE` — всё переопределяемо из `.env`, ручных правок контейнеров не требуется. `load_jwt_keyring`: previous активируется только наличием kid (без kid файл игнорируется; kid без файла/совпадающий с текущим/короткий секрет → fail-closed). Реальный сценарий проверен на Compose-стеке: v1→previous, новый секрет→v2, старые токены принимаются previous, новые подписываются v2, после удаления previous старые токены → 401 (unit-сценарий `test_jwt_key_rotation_full_scenario` + реальный прогон).
+- **CSRF/Origin (`router.py`):** сравнение полного нормализованного origin `(scheme, hostname, effective port)`; allowlist `security.cors.allowed_origins` также сравнивается полным origin; fail-closed на некорректные Origin/Referer/Host, userinfo/слэши в Host; X-Forwarded-Proto учитывается. Тесты: same-origin, другой hostname, другой порт, другая схема, allowlist (схема/порт/поддомен), подмена hostname, невалидные Origin/Referer (unit + integration).
+- **Конкурентность refresh/change_password/revoke_session/logout:** единый порядок блокировок PostgreSQL — строка `users` (FOR UPDATE) → строки `refresh_tokens` (FOR UPDATE / bulk UPDATE); refresh сначала определяет владельца, затем блокирует users и перечитывает токен `with_for_update().execution_options(populate_existing=True)`; revoke_session/logout также берут users-lock первыми; change_password уже держит users-lock. Исключены: активные дочерние токены после смены пароля/отзыва сессии/logout, deadlock, выдача токена после отзыва; строгий reuse detection сохранён (проигравший refresh после смены пароля видит revoked и получает 401 + аудит reuse). Детерминированные тесты на реальной PG17 (event-gate при удержании блокировок): refresh vs password change (оба порядка + un-gated parallel), refresh vs revoke_session, refresh vs logout; во всех — 0 активных токенов после завершения, дочерние отозваны, повторный refresh child → 401.
+- **JWT claims:** `jti` обязателен и проверяется как валидный UUID (отсутствие/некорректность → 401); тесты на отсутствие/невалидный jti; остальные claims без изменений.
+- **Сессии `created_at`:** `GET /auth/sessions` отдаёт время создания семейства = `min(created_at)` по ВСЕМ токенам семейства (включая ротированные), не время последней ротации; без миграций; интеграционный тест через две ротации.
+- **Gitleaks (CI run #23, 4 находки):** все 4 — false positives правила `generic-api-key` на тестовых константах (пароли/JWT-ключи в `backend/tests/auth/test_auth_service.py`, `backend/tests/auth/test_passwords.py`, `tests/db/test_auth_api.py`, `tests/db/test_auth_ws_ticket.py`); реальных секретов нет. Текущие тесты переписаны на не-секретоподобные конструкции, добавлен `.gitleaks.toml`: правила не отключены (`useDefault=true`), одна узкая запись allowlist с `condition="AND"` — только 4 указанных тест-файла И точные литералы старых фикстур; проверено probe-тестом (тот же литерал вне разрешённого файла детектится). `--config=/repo/.gitleaks.toml` подключён в infra-тесте, Makefile `secrets-check`, CI.
+- **Документация:** DEPLOYMENT §5/§8 (пошаговая ротация через Compose), SECURITY §5 (jti, compose-ротация), `deploy/secrets/README.md`, `deploy/secrets/app.env.example`, `.env.example`, TESTING §2.3, DECISIONS journal.
+
+### Verified (фактически выполнено локально 2026-12-24)
+- backend: pytest **192/192** ✓, ruff ✓, format ✓, mypy strict ✓ (76 файлов).
+- DB+Redis (реальные PG17/Redis 7.4): `make test-db` **145/145** ✓ (+7: 5 конкурентных, created_at, allowlist).
+- Ротация ключей: unit-сценарий ✓ и реальный Compose-стенд (v1→previous→удалён) ✓.
+- Gitleaks с `.gitleaks.toml`: 0 находок ✓; probe вне allowlist детектится ✓.
+- tus e2e 11/11 ✓; load 3/3 ✓; restarts 3/3 (локально) ✓; fs 7 ✓; 1 GiB 1 ✓.
+- coverage: storage 90% (≥85) ✓; backend 90% (≥80) ✓.
+- infra 45/45 ✓ (включая gitleaks-тест); frontend eslint/tsc/vitest 9/build ✓; compose config-check ✓.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added — ЭТАП 5.1: Authentication Core (ветка `stage/5.1-authentication-core`, D-045)

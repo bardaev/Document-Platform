@@ -1,0 +1,27 @@
+# Gitleaks configuration (D-045 review): default rules kept intact; ONE
+# narrow allowlist entry for reviewed test-only credential fixtures that
+# generic-api-key flags on test constants. Conditions are ANDed: a finding
+# is exempt only if it is in one of the four test files AND its secret
+# value is exactly one of the listed fixture literals. No rules are
+# disabled, no directories/files are excluded wholesale.
+title = "Document Platform gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Reviewed false positives: test-only password/JWT-key fixture literals (non-production)"
+condition = "AND"
+regexTarget = "secret"
+paths = [
+  '''^backend/tests/auth/test_auth_service\.py$''',
+  '''^backend/tests/auth/test_passwords\.py$''',
+  '''^tests/db/test_auth_api\.py$''',
+  '''^tests/db/test_auth_ws_ticket\.py$''',
+]
+regexes = [
+  '''^unit-test-secret-0123456789-0123456789-abcdef$''',
+  '''^previous-secret-0123456789-0123456789-xyz$''',
+  '''^correct-horse-battery-staple-42$''',
+  '''^Correct-Horse-Battery-42$''',
+]

@@ -17,7 +17,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.audit import recorder
@@ -173,6 +173,23 @@ def _revoke_user_families(session: Session, user_id: uuid.UUID, *, reason: str) 
     )
 
 
+def _lock_user(session: Session, user_id: uuid.UUID) -> User | None:
+    """Row lock on users taken FIRST by every token-mutating flow.
+
+    Unified lock order (D-045 concurrency): users row (FOR UPDATE) ->
+    refresh_tokens rows (FOR UPDATE / bulk UPDATE). refresh, change_password,
+    revoke_session, logout and login all follow it, so:
+    - a rotating refresh cannot insert an active child after a concurrent
+      password change / session revoke / logout (they serialize on the user);
+    - a refresh that loses the race re-reads the token under the locks and
+      sees the revocation (strict reuse detection still applies);
+    - no lock-order cycle (no flow locks a refresh token row before the user).
+    """
+    return session.execute(
+        select(User).where(User.id == user_id).with_for_update()
+    ).scalar_one_or_none()
+
+
 def login(
     session: Session,
     *,
@@ -321,16 +338,31 @@ def refresh(
     refresh_ttl_days: int,
     now: datetime | None = None,
 ) -> RefreshResult:
-    """Rotate a refresh token atomically with strict reuse detection (§6)."""
+    """Rotate a refresh token atomically with strict reuse detection (§6).
+
+    Lock order: users row -> refresh_tokens row. The token is first located
+    without a lock to learn its owner, then re-read FOR UPDATE (populate_existing)
+    after the user lock — state checked here is always post-lock.
+    """
     if not raw_token or len(raw_token) > 256:
         raise AuthFlowError(401, "unauthorized", "Invalid refresh token")
     current = now or datetime.now(UTC)
+    peek = session.execute(
+        select(RefreshToken).where(RefreshToken.token_hash == token_hash(raw_token))
+    ).scalar_one_or_none()
+    if peek is None:
+        raise AuthFlowError(401, "unauthorized", "Invalid refresh token")
+    token_id = peek.id
+    user_id = peek.user_id
+    user = _lock_user(session, user_id)
     token = session.execute(
         select(RefreshToken)
-        .where(RefreshToken.token_hash == token_hash(raw_token))
+        .where(RefreshToken.id == token_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
-    if token is None:
+    if token is None or user is None:
+        session.rollback()
         raise AuthFlowError(401, "unauthorized", "Invalid refresh token")
     if token.revoked_at is not None:
         # Reuse of a rotated/revoked token => revoke the whole family.
@@ -351,12 +383,7 @@ def refresh(
     if token.expires_at <= current:
         session.rollback()
         raise AuthFlowError(401, "unauthorized", "Refresh token expired")
-    user = session.get(User, token.user_id)
-    if (
-        user is None
-        or not user.is_active
-        or (user.locked_until is not None and user.locked_until > current)
-    ):
+    if not user.is_active or (user.locked_until is not None and user.locked_until > current):
         _revoke_family(session, token.family_id, reason="account_disabled", now=current)
         session.commit()
         raise AuthFlowError(401, "unauthorized", "Invalid refresh token")
@@ -402,6 +429,10 @@ def logout(
     if not raw_token or len(raw_token) > 256:
         return
     current = now or datetime.now(UTC)
+    # Unified lock order: users row first, then refresh token rows.
+    if _lock_user(session, principal_user_id) is None:
+        session.rollback()
+        return
     token = session.execute(
         select(RefreshToken)
         .where(RefreshToken.token_hash == token_hash(raw_token))
@@ -437,9 +468,9 @@ def change_password(
     current = now or datetime.now(UTC)
     if not isinstance(current_password, str) or len(current_password) > MAX_PASSWORD_LEN:
         raise AuthFlowError(400, "validation_error", "Invalid password payload")
-    user = session.execute(
-        select(User).where(User.id == principal_user_id).with_for_update()
-    ).scalar_one_or_none()
+    # Unified lock order: users row first — serializes with refresh/revoke/logout,
+    # so no refresh can insert an active child while families are being revoked.
+    user = _lock_user(session, principal_user_id)
     if user is None or not user.is_active:
         raise AuthFlowError(401, "unauthorized", "Invalid credentials")
     valid, _ = verify_password(current_password, user.password_hash)
@@ -532,10 +563,21 @@ def list_sessions(
             and tok.expires_at > current
         ):
             current_family = tok.family_id
+    # Session created_at = family creation time: min(created_at) across ALL
+    # tokens of the family (rotated ancestors included), not the time of the
+    # first still-active token. No schema change needed.
+    family_created: dict[uuid.UUID, datetime] = {}
+    if families:
+        created_rows = session.execute(
+            select(RefreshToken.family_id, func.min(RefreshToken.created_at))
+            .where(RefreshToken.family_id.in_(list(families.keys())))
+            .group_by(RefreshToken.family_id)
+        ).all()
+        family_created = {fid: created for fid, created in created_rows}
     result = [
         SessionInfo(
             family_id=info.family_id,
-            created_at=info.created_at,
+            created_at=family_created.get(info.family_id, info.created_at),
             ip=info.ip,
             user_agent=info.user_agent,
             current=info.family_id == current_family,
@@ -560,12 +602,17 @@ def revoke_session(
     cookie (the caller should clear that cookie).
     """
     current = now or datetime.now(UTC)
+    # Unified lock order: users row first, then the family's refresh token rows.
+    if _lock_user(session, principal_user_id) is None:
+        session.rollback()
+        raise AuthFlowError(404, "not_found", "Session not found")
     owned = session.execute(
         select(RefreshToken.id)
         .where(RefreshToken.family_id == family_id, RefreshToken.user_id == principal_user_id)
         .limit(1)
     ).first()
     if owned is None:
+        session.rollback()
         raise AuthFlowError(404, "not_found", "Session not found")
     was_current = False
     if current_refresh_raw:

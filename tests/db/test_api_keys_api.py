@@ -623,6 +623,22 @@ def test_api_key_authentication_scopes_and_conditions(
     read_foreign = asyncio.run(_get_upload(api_app, foreign_read_key["secret"], other_upload))
     assert read_foreign.status_code == 404
 
+    # GET /auth/api-keys lists only currently valid keys: the expired key is
+    # absent, active keys remain (revoked keys are covered in another test).
+    async def active_listing() -> list[str]:
+        async with _client(api_app) as client:
+            resp = await client.get(
+                "/api/v1/auth/api-keys",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert resp.status_code == 200
+            return [item["id"] for item in resp.json()["items"]]
+
+    listed_ids = asyncio.run(active_listing())
+    assert expired_key["id"] not in listed_ids
+    assert read_key["id"] in listed_ids
+    assert wrong_scope["id"] in listed_ids and disabled_key["id"] in listed_ids
+
 
 async def _get_upload(app: object, secret: str, upload_id: str) -> httpx.Response:
     async with _client(app) as client:

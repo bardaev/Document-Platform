@@ -14,7 +14,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -194,17 +194,23 @@ def create_api_key(
     return row, raw
 
 
-def list_api_keys(session: Session, *, principal: Principal) -> list[ApiKey]:
-    """Return ACTIVE (non-revoked) keys of the owner, newest first.
+def list_api_keys(
+    session: Session, *, principal: Principal, now: datetime | None = None
+) -> list[ApiKey]:
+    """Return CURRENTLY VALID keys of the owner, newest first (D-046).
 
-    Contract fields only; revoked keys disappear from the list (D-046).
+    Only non-revoked and non-expired keys (`revoked_at IS NULL` and
+    `expires_at IS NULL OR expires_at > now`) are listed; contract fields
+    only (no secret/hash, no revocation-status field).
     """
+    current = now or datetime.now(UTC)
     rows = (
         session.execute(
             select(ApiKey)
             .where(
                 ApiKey.user_id == principal.user_id,
                 ApiKey.revoked_at.is_(None),
+                or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > current),
             )
             .order_by(ApiKey.created_at.desc(), ApiKey.id.desc())
         )

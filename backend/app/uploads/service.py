@@ -15,13 +15,10 @@ and re-check status, serializing hooks against cleanup and each other.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import os
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -37,6 +34,7 @@ from app.files.models import File, Folder, UploadSession
 from app.storage.errors import StorageError
 from app.storage.paths import sanitize_name
 from app.storage.service import StorageManager
+from app.storage.upload_lock import upload_lock
 from app.uploads.schemas import (
     TusFileInfoChanges,
     TusHookRequest,
@@ -111,27 +109,6 @@ class UploadService:
     def __init__(self, storage: StorageManager, *, max_size: int) -> None:
         self.storage = storage
         self.max_size = max_size
-
-    @contextmanager
-    def _upload_lock(self, upload_id: uuid.UUID) -> Iterator[None]:
-        """Cross-process serialization of finish() for one upload session.
-
-        Held across promote's intermediate commit (a transaction-scoped lock
-        would be released there), so a concurrent repeat pre-finish WAITS for
-        the first synchronous scan/attach to finish instead of confirming
-        early. flock is released automatically on process crash. Lock order:
-        upload flock -> session row -> quota advisory -> storage SHA advisory
-        -> object row -> objects flock (no path takes them in reverse).
-        """
-        lock_dir = self.storage.root / "metadata" / "locks"
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_dir / f"upload-{upload_id}.lock", os.O_CREAT | os.O_RDWR, 0o640)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
 
     # ---------- admission ----------
 
@@ -281,9 +258,9 @@ class UploadService:
         upload_id = _session_id(req.Event.Upload.ID)
         if upload_id is None:
             return _fail(404, "not_found", "Upload session not found")
-        # Serialized per upload across processes: a concurrent repeat finish
-        # waits for the first synchronous scan to complete (see _upload_lock).
-        with self._upload_lock(upload_id):
+        # Serialized per upload across processes (shared with cleanup_staging):
+        # a concurrent repeat finish waits for the first synchronous scan.
+        with upload_lock(self.storage.root, upload_id):
             return self._finish_locked(session, upload_id, req)
 
     def _finish_terminal_or_recover(self, session: Session, us: UploadSession) -> TusHookResponse:

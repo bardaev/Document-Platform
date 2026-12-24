@@ -12,6 +12,22 @@
 ### Planned
 - Этапы 5–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.4.2] - 2026-12-24
+
+### Fixed — ЭТАП 4: cleanup finished-сессий vs синхронный pre-finish (ветка `stage/4-tus-uploads`, D-043/D-044 без изменений)
+- **Причина:** ветка очистки finished/cancelled в `cleanup_staging()` не имела блокировки (только active-ветка использовала FOR UPDATE SKIP LOCKED). После промежуточного commit promote (status=finished, сканирование ещё идёт и использует handoff-файл) просроченная сессия попадала в finished-ветку — cleanup мог удалить `.handoff`/staging во время выполняющегося promote.
+- **Решение:** механизм per-upload flock вынесен в общий модуль `backend/app/storage/upload_lock.py` (`upload_lock(storage_root, upload_id)`), используется и `UploadService.finish()`, и `cleanup_staging()`. Очистка сессий (active-expired и finished/cancelled) переписана: единый проход по кандидатам, для каждого — **upload flock → блокировка строки upload_sessions (FOR UPDATE SKIP LOCKED)**, затем повторная проверка статуса и `expires_at` под обеими блокировками (снимок до блокировок не используется). Staging-файлы (.handoff включительно) не удаляются, пока promote/recovery удерживает flock; `terminate()`/`post-receive` flock не требуют — deadlock исключён; занятая строка пропускается до следующего прохода. `cleanup_staging` принимает storage root (uploads_dir = root/staging/uploads). Поведение active-expired и cancelled веток сохранено.
+- **Тесты (+3 DB, реальный PG17):** cleanup стартует при активном pre-finish (scan заблокирован на barrier, виден промежуточный commit status=finished/pending) → cleanup блокируется на flock, handoff/исходный staging не удалены; после release scan pre-finish завершается, cleanup удаляет staging-остатки, объект/ref_count/ready сохранены; повторный cleanup идемпотентен (removed=0, без session-записей). Конкурентный cleanup (2 потока, active/finished/cancelled) + повторный запуск: статусы корректны (active→expired, cancelled/finished не меняются), файлы удалены, без ошибок. Cleanup между ошибкой scan и recovery: staging удалён, но восстановление из quarantine доводит файл до ready (ref_count=1). Обновлён существующий тест ожидания finish (теперь cleanup блокируется на flock и не истекает finished-сессию).
+- **Документация:** STORAGE §3.6 (порядок блокировок и re-check cleanup), TESTING §2.3 (113 DB-тестов).
+
+### Verified (фактически выполнено локально 2026-12-24)
+- backend: pytest **161/161** ✓, ruff ✓, format ✓ (137 файлов), mypy strict ✓ (71 файл).
+- DB (реальный PG17): `make test-db` **113/113** ✓ (+3 новых).
+- tus e2e: `make test-tus` **11/11** ✓; load: `make test-tus-load` **3/3** ✓ (tusd peak 22.19 MiB/512 MiB); restarts (локально): `make test-tus-restarts` **3/3** ✓.
+- FS: `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓.
+- Coverage (combine host+container): storage **90%** (≥85) ✓; backend **90%** (≥80) ✓.
+- infra: **45/45** ✓; frontend: eslint/tsc/vitest 9/9/build ✓; gitleaks: no leaks ✓.
+
 ## [0.4.1] - 2026-12-24
 
 ### Fixed — ЭТАП 4: corrective-исправления независимой проверки (ветка `stage/4-tus-uploads`, D-043/D-044 без изменений)

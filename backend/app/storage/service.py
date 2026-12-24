@@ -492,7 +492,7 @@ class StorageManager:
     def cleanup_staging(self) -> CleanupReport:
         with self.session_factory() as session:
             hours = int(get_setting(session, "retention.upload_sessions_hours", 24))
-            return cleanup.cleanup_staging(session, self.root / "staging", expiration_hours=hours)
+            return cleanup.cleanup_staging(session, self.root, expiration_hours=hours)
 
     def cleanup_work_orphans(self) -> CleanupReport:
         with self.session_factory() as session:

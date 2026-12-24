@@ -549,7 +549,7 @@ def test_concurrent_finish_and_terminate_consistent(
             assert row[0] == "cancelled" and row[1] is None
 
 
-def test_cleanup_skips_session_locked_by_finish(
+def test_cleanup_waits_for_finish_and_never_expires_finished_session(
     app: object,
     rw: psycopg.Connection,
     user_id: str,
@@ -558,6 +558,12 @@ def test_cleanup_skips_session_locked_by_finish(
     jwt_secret: str,
     storage_root: Path,
 ) -> None:
+    """Cleanup serializes with finish via the shared per-upload flock.
+
+    While finish runs, cleanup waits (no staging deletion, no expiry); after
+    finish completes the session is finished, so cleanup only drops staging
+    remnants — the published object is untouched.
+    """
     auth = f"Bearer {_mint(jwt_secret, user_id)}"
     payload = _png_bytes(6, 6)
     sid = _create_session(auth, token, app, len(payload))
@@ -590,21 +596,43 @@ def test_cleanup_skips_session_locked_by_finish(
         except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
-    t = threading.Thread(target=finish_worker)
-    t.start()
+    t_finish = threading.Thread(target=finish_worker)
+    t_finish.start()
     assert finish_started.wait(timeout=30)
-    # finish holds the session row lock: cleanup must NOT expire the session.
-    report = service.storage.cleanup_staging()
-    assert f"session_expired:{sid}" not in report.details
+
+    cleanup_reports: list[object] = []
+    cleanup_errors: list[Exception] = []
+
+    def cleanup_worker() -> None:
+        try:
+            cleanup_reports.append(service.storage.cleanup_staging())
+        except Exception as exc:  # noqa: BLE001
+            cleanup_errors.append(exc)
+
+    t_cleanup = threading.Thread(target=cleanup_worker)
+    t_cleanup.start()
+    t_cleanup.join(timeout=1.5)
+    assert t_cleanup.is_alive(), "cleanup ran while finish held the upload flock"
+    # Finish is gated before promote: the session is NOT expired, files intact.
+    assert (
+        rw.execute("SELECT status FROM upload_sessions WHERE id = %s", (sid,)).fetchone()[0]
+        == "active"
+    )
+    assert (uploads / sid).is_file()
+
     release_finish.set()
-    t.join(timeout=60)
+    t_finish.join(timeout=60)
+    t_cleanup.join(timeout=60)
+    assert not t_finish.is_alive() and not t_cleanup.is_alive()
     assert not errors, errors
+    assert not cleanup_errors, cleanup_errors
     service.storage.promote = real_promote  # type: ignore[method-assign]
     row = rw.execute("SELECT status, file_id FROM upload_sessions WHERE id = %s", (sid,)).fetchone()
     assert row[0] == "finished" and row[1] is not None
-    # Published object survives; stale staging original is cleaned afterwards.
-    assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 1
-    service.storage.cleanup_staging()
+    # Cleanup saw the finished session after the flock was released: staging
+    # remnants removed, never expired, published object survives.
+    details = cleanup_reports[0].details  # type: ignore[attr-defined]
+    assert f"session_expired:{sid}" not in details
     assert not (uploads / sid).exists()
     assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 1
 
@@ -965,3 +993,228 @@ def test_pre_finish_persistent_scan_error_never_confirms_success(
     assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 0
     state = rw.execute("SELECT status, scan_status FROM files").fetchone()
     assert state == ("quarantined", "pending")
+
+
+def test_cleanup_waits_for_running_pre_finish_and_preserves_handoff(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expired finished session: cleanup must wait for the running promote."""
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    payload = _png_bytes(13, 13)
+    sid = _create_session(auth, token, app, len(payload))
+    uploads = storage_root / "staging" / "uploads"
+    (uploads / sid).write_bytes(payload)
+    (uploads / f"{sid}.info").write_text("{}")
+    rw.execute(
+        "UPDATE upload_sessions SET expires_at = now() - interval '1 hour' WHERE id = %s", (sid,)
+    )
+    service = app.state.upload_service  # type: ignore[attr-defined]
+    real_scan = service.storage._scan
+    scan_started = threading.Event()
+    release_scan = threading.Event()
+
+    def gated_scan(path: object, declared_ext: object, session: object) -> object:
+        if not scan_started.is_set():
+            scan_started.set()
+            assert release_scan.wait(timeout=30)
+        return real_scan(path, declared_ext, session)
+
+    monkeypatch.setattr(service.storage, "_scan", gated_scan)
+    finish_results: list[httpx.Response] = []
+    finish_errors: list[Exception] = []
+
+    def finish_worker() -> None:
+        async def call() -> httpx.Response:
+            async with _client(app) as client:
+                return await _call(client, _hook("pre-finish", sid), token)
+
+        try:
+            finish_results.append(asyncio.run(call()))
+        except Exception as exc:  # noqa: BLE001
+            finish_errors.append(exc)
+
+    t_finish = threading.Thread(target=finish_worker)
+    t_finish.start()
+    assert scan_started.wait(timeout=30)
+    # promote's intermediate commit: status=finished + pending file, the scan
+    # still owns the handoff.
+    row = rw.execute("SELECT status, file_id FROM upload_sessions WHERE id = %s", (sid,)).fetchone()
+    assert row[0] == "finished" and row[1] is not None
+    assert (uploads / sid).is_file()
+    assert (uploads / f"{sid}.handoff").is_file()
+
+    cleanup_reports: list[object] = []
+    cleanup_errors: list[Exception] = []
+
+    def cleanup_worker() -> None:
+        try:
+            cleanup_reports.append(service.storage.cleanup_staging())
+        except Exception as exc:  # noqa: BLE001
+            cleanup_errors.append(exc)
+
+    t_cleanup = threading.Thread(target=cleanup_worker)
+    t_cleanup.start()
+    t_cleanup.join(timeout=1.5)
+    assert t_cleanup.is_alive(), "cleanup ran while pre-finish still held the upload"
+    # Nothing of the in-flight promote was deleted.
+    assert (uploads / sid).is_file()
+    assert (uploads / f"{sid}.info").is_file()
+    assert (uploads / f"{sid}.handoff").is_file()
+
+    release_scan.set()
+    t_finish.join(timeout=30)
+    t_cleanup.join(timeout=30)
+    assert not t_finish.is_alive() and not t_cleanup.is_alive()
+    assert not finish_errors, finish_errors
+    assert not cleanup_errors, cleanup_errors
+    assert finish_results[0].status_code == 200
+    assert finish_results[0].json().get("HTTPResponse") is None
+
+    # After finish released the flock, cleanup removed the staging remnants
+    # (tusd original, .info, .handoff) and kept the published object.
+    for suffix in ("", ".info", ".handoff"):
+        assert not (uploads / f"{sid}{suffix}").exists()
+    file_row = rw.execute("SELECT status FROM files WHERE id = %s", (str(row[1]),)).fetchone()
+    assert file_row[0] == "ready"
+    assert rw.execute("SELECT ref_count FROM objects").fetchone()[0] == 1
+    assert (
+        rw.execute("SELECT status FROM upload_sessions WHERE id = %s", (sid,)).fetchone()[0]
+        == "finished"
+    )
+    # Idempotent re-run: nothing left to remove for this session.
+    again = service.storage.cleanup_staging()
+    assert again.removed == 0
+    assert f"session_expired:{sid}" not in again.details
+    assert f"session_staging_removed:{sid}" not in again.details
+    assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 1
+
+
+def test_cleanup_concurrent_and_cancelled_sessions(
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    storage_root: Path,
+    app: object,
+) -> None:
+    """Concurrent cleanup of active/finished/cancelled expired sessions."""
+    service = app.state.upload_service  # type: ignore[attr-defined]
+    uploads = storage_root / "staging" / "uploads"
+    specs = [
+        ("active", "expired"),
+        ("cancelled", "cancelled"),
+        ("finished", "finished"),
+        ("finished", "finished"),
+    ]
+    ids: list[tuple[str, str, str]] = []
+    for initial, expected in specs:
+        sid = str(uuid.uuid4())
+        rw.execute(
+            "INSERT INTO upload_sessions (id, user_id, file_name, status, expires_at) "
+            "VALUES (%s, %s, 'old.bin', %s, now() - interval '2 hours')",
+            (sid, user_id, initial),
+        )
+        for suffix in ("", ".info", ".handoff"):
+            (uploads / f"{sid}{suffix}").write_bytes(b"stale")
+        ids.append((sid, initial, expected))
+
+    barrier = threading.Barrier(2, timeout=30)
+    errors: list[Exception] = []
+    reports: list[object] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        try:
+            barrier.wait()
+            report = service.storage.cleanup_staging()
+            with lock:
+                reports.append(report)
+        except Exception as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not errors, errors
+    assert len(reports) == 2
+
+    for sid, initial, expected in ids:
+        status = rw.execute("SELECT status FROM upload_sessions WHERE id = %s", (sid,)).fetchone()[
+            0
+        ]
+        assert status == expected, f"{initial} -> {expected}, got {status}"
+        for suffix in ("", ".info", ".handoff"):
+            assert not (uploads / f"{sid}{suffix}").exists()
+
+    # Re-run is idempotent: no session details repeated, nothing removed.
+    again = service.storage.cleanup_staging()
+    for sid, _, _ in ids:
+        assert f"session_expired:{sid}" not in again.details
+        assert f"session_staging_removed:{sid}" not in again.details
+    assert service.storage.cleanup_staging().removed == 0
+
+
+def test_cleanup_between_failed_scan_and_recovery_preserves_recovery(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cleanup after a failed scan removes staging but recovery still succeeds
+    (the quarantine copy is what recovery scans/seals)."""
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    payload = _png_bytes(14, 14)
+    sid = _create_session(auth, token, app, len(payload))
+    uploads = storage_root / "staging" / "uploads"
+    (uploads / sid).write_bytes(payload)
+    rw.execute(
+        "UPDATE upload_sessions SET expires_at = now() - interval '1 hour' WHERE id = %s", (sid,)
+    )
+    service = app.state.upload_service  # type: ignore[attr-defined]
+    real_scan = service.storage._scan
+    calls = {"n": 0}
+
+    def flaky_scan(path: object, declared_ext: object, session: object) -> object:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("scan boom")
+        return real_scan(path, declared_ext, session)
+
+    monkeypatch.setattr(service.storage, "_scan", flaky_scan)
+
+    async def deliver(type_: str) -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(client, _hook(type_, sid), token)
+
+    first = asyncio.run(deliver("pre-finish"))
+    assert first.status_code == 500
+
+    # Flock released after the failed finish: cleanup may drop staging remnants.
+    report = service.storage.cleanup_staging()
+    assert f"session_staging_removed:{sid}" in report.details
+    for suffix in ("", ".info", ".handoff"):
+        assert not (uploads / f"{sid}{suffix}").exists()
+
+    retry = asyncio.run(deliver("post-finish"))
+    assert retry.status_code == 200
+    assert retry.json().get("HTTPResponse") is None
+    file_row = rw.execute("SELECT status FROM files").fetchone()
+    assert file_row[0] == "ready"
+    assert rw.execute("SELECT ref_count FROM objects").fetchone()[0] == 1
+    assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 1
+    # Published object survives subsequent cleanups.
+    service.storage.cleanup_staging()
+    assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 1

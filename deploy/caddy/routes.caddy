@@ -19,18 +19,26 @@
 		respond 404
 	}
 
-	# REST/WS/SSE — prefix preserved (no strip).
+	# REST/WS/SSE — prefix preserved (no strip). Client-supplied internal
+	# tokens are never forwarded to the API (D-044 defense in depth).
 	handle /api/* {
 		reverse_proxy api:8000 {
+			header_up -X-Internal-Token
 			flush_interval -1
 		}
 	}
 
-	# D-004: tus route arrives at stage 4. It MUST be `handle`, NOT `handle_path`:
-	# the /files/tus prefix is preserved and matches tusd -base-path /files/tus/.
-	# handle /files/tus/* {
-	# 	reverse_proxy tusd:8080
-	# }
+	# D-004/D-044: tus route — `handle`, NOT `handle_path`: the /files/tus
+	# prefix is preserved and matches tusd -base-path /files/tus/.
+	# X-Internal-Token is injected server-side from the secret read at Caddy
+	# startup; any client-supplied value is overwritten. tusd forwards it to
+	# the API hooks (-hooks-http-forward-headers).
+	handle /files/tus/* {
+		reverse_proxy tusd:8080 {
+			header_up X-Internal-Token {env.INTERNAL_HOOK_TOKEN}
+			flush_interval -1
+		}
+	}
 
 	# SPA static with fallback; immutable cache for hashed assets.
 	handle {

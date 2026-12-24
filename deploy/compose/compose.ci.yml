@@ -1,0 +1,6 @@
+# CI override: NO host port publishing — GitHub runners occupy 80/443
+# (the stage-3 CI failure). tus e2e clients run INSIDE the api container
+# against http://caddy (edge network), so published ports are not needed.
+services:
+  caddy:
+    ports: !reset []

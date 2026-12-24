@@ -26,6 +26,8 @@ services:
       - app_migrator_password
       - app_ro_password
       - backup_password
+      - jwt_secret
+      - internal_hook_token
     volumes:
       # Stage 3 storage tests WRITE (promote/seal/quarantine/work): rw in the
       # isolated test profile only; dev/prod api mounts follow the ro matrix.
@@ -40,6 +42,19 @@ services:
       # Disk-backed root for the 1 GiB streaming test (/tmp is tmpfs on some hosts).
       - /var/tmp/dp-large-storage:/srv/document-platform-large
       - ../../tests/db:/app/tests_db:ro
+      - ../../tests/tus:/app/tests_tus:ro
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+
+  tusd:
+    restart: "no"
+    # Test storage is owned by the invoking host user (uid 1000 in CI/dev).
+    user: "${DP_API_UID:-1000}:${DP_API_GID:-1000}"
+    volumes:
+      - /tmp/dp-test-storage/staging/uploads:/srv/document-platform/staging/uploads
     deploy:
       resources:
         limits:

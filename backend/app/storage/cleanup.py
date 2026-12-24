@@ -37,30 +37,60 @@ def cleanup_staging(
     cutoff = current - timedelta(hours=expiration_hours)
     uploads_dir = staging_root / "uploads"
 
-    expired = (
+    # One session per transaction with a row lock: a concurrent pre-finish
+    # handoff holds the same lock, so an in-flight upload is never expired
+    # out from under it (SKIP LOCKED skips it until the next pass).
+    while True:
+        sess = session.execute(
+            select(UploadSession)
+            .where(UploadSession.status == "active", UploadSession.expires_at < current)
+            .with_for_update(skip_locked=True)
+            .limit(1)
+        ).scalar_one_or_none()
+        if sess is None:
+            break
+        if sess.status != "active":
+            session.rollback()
+            continue
+        for suffix in ("", ".info", ".handoff"):
+            target = uploads_dir / f"{sess.id}{suffix}"
+            if target.is_file() and not target.is_symlink():
+                target.unlink()
+                report.removed += 1
+        sess.status = "expired"
+        report.details.append(f"session_expired:{sess.id}")
+        session.commit()
+
+    # Finished/cancelled sessions past their TTL: tusd originals are no longer
+    # needed (the object lives in objects/); published files are never touched.
+    stale_done = (
         session.execute(
             select(UploadSession).where(
-                UploadSession.status == "active", UploadSession.expires_at < current
+                UploadSession.status.in_(("finished", "cancelled")),
+                UploadSession.expires_at < current,
             )
         )
         .scalars()
         .all()
     )
-    for sess in expired:
-        target = uploads_dir / str(sess.id)
-        if target.is_file() and not target.is_symlink():
-            target.unlink()
-            report.removed += 1
-        sess.status = "expired"
-        report.details.append(f"session_expired:{sess.id}")
+    for sess in stale_done:
+        for suffix in ("", ".info", ".handoff"):
+            target = uploads_dir / f"{sess.id}{suffix}"
+            if target.is_file() and not target.is_symlink():
+                target.unlink()
+                report.removed += 1
+                report.details.append(f"session_staging_removed:{sess.id}")
     session.commit()
 
     if uploads_dir.is_dir():
         known_ids = {str(row[0]) for row in session.execute(select(UploadSession.id)).all()}
+        known_names = (
+            known_ids | {f"{i}.info" for i in known_ids} | {f"{i}.handoff" for i in known_ids}
+        )
         for entry in sorted(uploads_dir.iterdir()):
             if not entry.is_file() or entry.is_symlink():
                 continue
-            if entry.name in known_ids:
+            if entry.name in known_names:
                 continue
             mtime = datetime.fromtimestamp(entry.stat().st_mtime, tz=UTC)
             if mtime < cutoff:

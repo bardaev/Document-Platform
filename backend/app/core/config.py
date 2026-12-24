@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "Document Platform"
-    version: str = "0.2.0"
+    version: str = "0.4.0"
     environment: Environment = "dev"
     log_level: str = "INFO"
     storage_root: Path = Path("/srv/document-platform")
@@ -63,6 +63,13 @@ class Settings(BaseSettings):
     # required/on modes this is fail-closed (files stay quarantined).
     clamav_host: str | None = None
     clamav_port: int = Field(default=3310, ge=1, le=65535)
+
+    # Stage 4 (tus uploads, D-044). Secrets are FILE PATHS only (values are
+    # read at startup, never logged). Unset files => uploads fail closed.
+    jwt_secret_file: Path | None = None
+    internal_hook_token_file: Path | None = None
+    upload_max_size: int = Field(default=5368709120, ge=1)  # 5 GiB
+    upload_hook_timeout_s: int = Field(default=120, ge=1, le=3600)
 
     @field_validator("log_level")
     @classmethod

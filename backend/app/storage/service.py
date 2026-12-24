@@ -56,6 +56,7 @@ from app.storage.streaming import atomic_write_from_stream, copy_stream_verified
 from app.storage.workdir import WorkdirManager
 
 _SIZE_MISMATCH_TOLERANCE = 0.01
+_QUARANTINE_LINK_ATTEMPTS = 8
 
 
 class StorageManager:
@@ -224,8 +225,11 @@ class StorageManager:
             )
 
         deduplicated = self.store.exists(sha)
-        seal_source = quarantine_path if quarantine_path.is_file() else source
-        self.store.seal_from(seal_source, sha, size)
+        # Seal from THIS promote's own source (stable until our post-commit
+        # unlink). The quarantine entry is shared per-SHA: a concurrent
+        # promote of the same content unlinks it after its own commit, so
+        # reading it here raced into FileNotFoundError under parallel uploads.
+        self.store.seal_from(source, sha, size)
         obj = self._attach_object(session, file, sha, size, report, source=source)
         session.commit()
         source.unlink(missing_ok=True)
@@ -325,8 +329,13 @@ class StorageManager:
         ).scalar_one()
         if not self.store.exists(sha):
             quarantine_path = self.store.quarantine_path(sha)
-            fallback = quarantine_path if quarantine_path.is_file() else source
-            if fallback is None or not fallback.is_file():
+            # Own source first (stable for the live promote); recovery
+            # (complete_promote) has no source and uses the quarantine entry.
+            if source is not None and source.is_file():
+                fallback = source
+            elif quarantine_path.is_file():
+                fallback = quarantine_path
+            else:
                 raise StorageError("object file vanished under lock; no source to re-seal")
             self.store.seal_from(fallback, sha, size)
         refs.incref(session, obj.id)
@@ -364,16 +373,33 @@ class StorageManager:
 
     def _link_into_quarantine(self, source: Path, quarantine_path: Path) -> None:
         self.quarantine.mkdir(parents=True, exist_ok=True)
-        if quarantine_path.exists():
-            if quarantine_path.stat().st_size != source.stat().st_size:
-                raise StorageConflict("quarantine entry size mismatch")
-            return
-        try:
-            os.link(source, quarantine_path)
-        except OSError as exc:
-            if exc.errno != errno.EXDEV:
-                raise
-            copy_stream_verified(source, quarantine_path)
+        # The quarantine entry is shared per SHA: a concurrent promote of the
+        # same content may unlink it right after our exists()/stat() checks
+        # (FileNotFoundError) or win the os.link() race (FileExistsError).
+        # Both resolve by re-checking the entry; bounded retries, fail-closed.
+        for _ in range(_QUARANTINE_LINK_ATTEMPTS):
+            try:
+                if quarantine_path.exists():
+                    if quarantine_path.stat().st_size != source.stat().st_size:
+                        raise StorageConflict("quarantine entry size mismatch")
+                    return
+                try:
+                    os.link(source, quarantine_path)
+                    return
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    copy_stream_verified(source, quarantine_path)
+                    return
+            except FileNotFoundError:
+                continue
+        # Races persisted: same-SHA promotes of identical content are actively
+        # churning the shared entry. Proceeding is safe — seal and scan use
+        # THIS promote's own source, and crash recovery finds either the
+        # sealed object (verify path) or a concurrent promote's entry.
+        return
 
     # ---------- lifecycle / maintenance wrappers ----------
 

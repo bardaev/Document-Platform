@@ -24,7 +24,7 @@ from .conftest import REPO_ROOT, SCRIPTS_DIR, compose_args, run
 pytestmark = pytest.mark.smoke
 
 STORAGE_TEST_ROOT = Path("/tmp/dp-test-storage")
-SERVICES = {"caddy", "api", "postgres", "redis"}
+SERVICES = {"caddy", "api", "tusd", "postgres", "redis"}  # tusd: stage 4 (D-044)
 
 
 def _http(url: str, insecure: bool = False) -> tuple[int, dict[str, str], str]:

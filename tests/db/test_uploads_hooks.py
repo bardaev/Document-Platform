@@ -1,0 +1,675 @@
+"""tus hook integration on real PG17 + real FS (stage 4, D-044).
+
+Exercises the ASGI app (router -> UploadService -> StorageManager) with the
+exact tusd hook JSON shapes. Concurrency/crash scenarios use threads and
+deliberately interrupted state, not just happy paths.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import psycopg
+import pytest
+
+from .test_storage_promote import _png_bytes
+
+
+@pytest.fixture
+def app(sm: object, storage_root: Path) -> object:
+    from app.core.config import get_settings
+    from app.core.db import create_sync_engine_from_settings, sync_session_factory
+    from app.main import create_app
+    from app.storage.scan.clamav import ClamdUnavailable
+    from app.storage.service import StorageManager
+    from app.uploads.service import UploadService
+
+    settings = get_settings()
+    application = create_app(settings)
+    engine = create_sync_engine_from_settings(settings)
+    factory = sync_session_factory(engine)
+    storage = StorageManager(storage_root, factory, clamav_scanner=ClamdUnavailable())
+    application.state.sync_session_factory = factory
+    application.state.upload_service = UploadService(storage, max_size=settings.upload_max_size)
+    application.state.jwt_secret = Path("/run/secrets/jwt_secret").read_text().strip()
+    application.state.internal_hook_token = (
+        Path("/run/secrets/internal_hook_token").read_text().strip()
+    )
+    yield application
+    engine.dispose()
+
+
+@pytest.fixture
+def token(app: object) -> str:
+    return app.state.internal_hook_token  # type: ignore[attr-defined]
+
+
+@pytest.fixture
+def jwt_secret(app: object) -> str:
+    return app.state.jwt_secret  # type: ignore[attr-defined]
+
+
+def _mint(jwt_secret: str, user_id: str, role: str = "admin") -> str:
+    from app.auth.models import User
+    from app.auth.service import mint_access_token
+
+    user = User(id=uuid.UUID(user_id), username="u", password_hash="x", role=role, is_active=True)
+    return mint_access_token(user, jwt_secret)
+
+
+def _hook(
+    type_: str,
+    upload_id: str = "",
+    *,
+    size: int | None = None,
+    offset: int = 0,
+    metadata: dict | None = None,
+    auth: str | None = None,
+    deferred: bool = False,
+) -> dict:
+    header: dict = {}
+    if auth is not None:
+        header["Authorization"] = [auth]
+    return {
+        "Type": type_,
+        "Event": {
+            "Upload": {
+                "ID": upload_id,
+                "Size": size,
+                "SizeIsDeferred": deferred,
+                "Offset": offset,
+                "MetaData": metadata or {},
+            },
+            "HTTPRequest": {"Method": "POST", "URI": "/files/tus/", "Header": header},
+        },
+    }
+
+
+def _client(app: object) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")  # type: ignore[arg-type]
+
+
+async def _call(client: httpx.AsyncClient, body: dict, token: str) -> httpx.Response:
+    return await client.post("/internal/tus", json=body, headers={"X-Internal-Token": token})
+
+
+def _rejection(resp: httpx.Response) -> dict:
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["RejectUpload"] is True
+    return json.loads(data["HTTPResponse"]["Body"])["error"]
+
+
+def test_pre_create_success_returns_uuid_and_session(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+) -> None:
+    async def scenario() -> None:
+        async with _client(app) as client:
+            resp = await _call(
+                client,
+                _hook(
+                    "pre-create",
+                    size=1024,
+                    metadata={"filename": "../evil/name.bin"},
+                    auth=f"Bearer {_mint(jwt_secret, user_id)}",
+                ),
+                token,
+            )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data.get("RejectUpload", False) is False
+        new_id = data["ChangeFileInfo"]["ID"]
+        uuid.UUID(new_id)  # valid UUID assigned by the hook
+        assert data["ChangeFileInfo"]["MetaData"]["filename"] == "evilname.bin"
+        row = rw.execute(
+            "SELECT user_id, status, declared_size, file_name, expires_at "
+            "FROM upload_sessions WHERE id = %s",
+            (new_id,),
+        ).fetchone()
+        assert str(row[0]) == user_id
+        assert row[1] == "active"
+        assert row[2] == 1024
+        assert row[3] == "evilname.bin"
+        assert row[4] > datetime.now(UTC) + timedelta(hours=23)
+
+    asyncio.run(scenario())
+
+
+def test_pre_create_rejects_missing_invalid_and_foreign_auth(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+) -> None:
+    async def scenario() -> None:
+        async with _client(app) as client:
+            resp = await _call(client, _hook("pre-create", size=10), token)
+            assert _rejection(resp)["code"] == "unauthorized"
+            resp = await _call(client, _hook("pre-create", size=10, auth="Bearer forged"), token)
+            assert _rejection(resp)["code"] == "unauthorized"
+            # Valid JWT of ANOTHER user must create the session for THAT user,
+            # never for a client-claimed identity.
+            other = rw.execute(
+                "INSERT INTO users (username, password_hash, role) "
+                "VALUES ('other', 'x', 'user') RETURNING id"
+            ).fetchone()[0]
+            resp = await _call(
+                client,
+                _hook(
+                    "pre-create", size=10, auth=f"Bearer {_mint(jwt_secret, str(other), 'user')}"
+                ),
+                token,
+            )
+            new_id = resp.json()["ChangeFileInfo"]["ID"]
+            row = rw.execute(
+                "SELECT user_id FROM upload_sessions WHERE id = %s", (new_id,)
+            ).fetchone()
+            assert str(row[0]) == str(other)
+
+    asyncio.run(scenario())
+
+
+def test_hook_endpoint_requires_internal_token(
+    app: object, user_id: str, clamav_mode: object, jwt_secret: str
+) -> None:
+    async def scenario() -> None:
+        async with _client(app) as client:
+            resp = await client.post(
+                "/internal/tus",
+                json=_hook("pre-create", size=10, auth=f"Bearer {_mint(jwt_secret, user_id)}"),
+            )
+            assert resp.status_code == 401
+            resp = await client.post(
+                "/internal/tus",
+                json=_hook("pre-create", size=10),
+                headers={"X-Internal-Token": "wrong"},
+            )
+            assert resp.status_code == 401
+
+    asyncio.run(scenario())
+
+
+def test_pre_create_size_cap_and_quota(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+) -> None:
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+
+    async def scenario() -> None:
+        async with _client(app) as client:
+            resp = await _call(client, _hook("pre-create", size=5368709121, auth=auth), token)
+            assert _rejection(resp)["code"] == "payload_too_large"
+            rw.execute(
+                "INSERT INTO settings (key, value) VALUES ('quota.user_bytes', '1000'::jsonb) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            )
+            resp = await _call(client, _hook("pre-create", size=2000, auth=auth), token)
+            error = _rejection(resp)
+            assert error["code"] == "quota_exceeded"
+            assert error["details"]["quota_bytes"] == 1000
+
+    asyncio.run(scenario())
+
+
+def test_pre_create_disk_and_clamav_fail_closed(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    service = app.state.upload_service  # type: ignore[attr-defined]
+
+    async def scenario() -> None:
+        async with _client(app) as client:
+            monkeypatch.setattr(service.storage, "disk_admission", lambda: (False, 1, 20 * 1024**3))
+            resp = await _call(client, _hook("pre-create", size=10, auth=auth), token)
+            error = _rejection(resp)
+            assert error["code"] == "admission_rejected"
+            assert error["details"]["disk_free_bytes"] == 1
+            monkeypatch.undo()
+            # required mode + unavailable clamd => fail-closed admission
+            clamav_mode("required")  # type: ignore[operator]
+            resp = await _call(client, _hook("pre-create", size=10, auth=auth), token)
+            assert _rejection(resp)["code"] == "admission_rejected"
+            clamav_mode("off")  # type: ignore[operator]
+            resp = await _call(client, _hook("pre-create", size=10, auth=auth), token)
+            assert resp.json().get("RejectUpload", False) is False
+
+    asyncio.run(scenario())
+
+
+def test_pre_create_foreign_folder_forbidden(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+) -> None:
+    other = rw.execute(
+        "INSERT INTO users (username, password_hash, role) "
+        "VALUES ('other2', 'x', 'user') RETURNING id"
+    ).fetchone()[0]
+    folder = rw.execute(
+        "INSERT INTO folders (owner_id, name) VALUES (%s, 'private') RETURNING id", (str(other),)
+    ).fetchone()[0]
+
+    async def scenario() -> None:
+        async with _client(app) as client:
+            resp = await _call(
+                client,
+                _hook(
+                    "pre-create",
+                    size=10,
+                    metadata={"folder_id": str(folder)},
+                    auth=f"Bearer {_mint(jwt_secret, user_id)}",
+                ),
+                token,
+            )
+            assert _rejection(resp)["code"] == "forbidden"
+
+    asyncio.run(scenario())
+
+
+def _create_session(client_body_auth: str, token: str, app: object, size: int) -> str:
+    async def scenario() -> str:
+        async with _client(app) as client:
+            resp = await _call(client, _hook("pre-create", size=size, auth=client_body_auth), token)
+            assert resp.status_code == 200
+            return str(resp.json()["ChangeFileInfo"]["ID"])
+
+    return asyncio.run(scenario())
+
+
+def test_post_receive_offset_monotonic_and_no_reactivation(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+) -> None:
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    sid = _create_session(auth, token, app, 4096)
+
+    async def scenario() -> None:
+        async with _client(app) as client:
+            await _call(client, _hook("post-receive", sid, offset=1000), token)
+            await _call(client, _hook("post-receive", sid, offset=500), token)  # stale replay
+            await _call(client, _hook("post-receive", sid, offset=1000), token)  # duplicate
+            row = rw.execute(
+                'SELECT "offset", status FROM upload_sessions WHERE id = %s', (sid,)
+            ).fetchone()
+            assert row[0] == 1000 and row[1] == "active"
+            rw.execute("UPDATE upload_sessions SET status = 'finished' WHERE id = %s", (sid,))
+            await _call(client, _hook("post-receive", sid, offset=4096), token)
+            row = rw.execute(
+                'SELECT "offset", status FROM upload_sessions WHERE id = %s', (sid,)
+            ).fetchone()
+            assert row[0] == 1000 and row[1] == "finished"
+
+    asyncio.run(scenario())
+
+
+def test_finish_promotes_quarantine_outbox_and_idempotent(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+) -> None:
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    payload = _png_bytes(9, 9)
+    sid = _create_session(auth, token, app, len(payload))
+    data = storage_root / "staging" / "uploads" / sid
+    data.write_bytes(payload)
+    (storage_root / "staging" / "uploads" / f"{sid}.info").write_text("{}")
+
+    async def scenario() -> None:
+        async with _client(app) as client:
+            resp = await _call(client, _hook("pre-finish", sid), token)
+            assert resp.status_code == 200
+            assert resp.json().get("HTTPResponse") is None
+            # Redelivery (post-finish async + repeated pre-finish) is safe.
+            for type_ in ("post-finish", "pre-finish", "post-finish"):
+                resp = await _call(client, _hook(type_, sid), token)
+                assert resp.status_code == 200
+
+    asyncio.run(scenario())
+    row = rw.execute(
+        "SELECT status, file_id, sha256, finished_at FROM upload_sessions WHERE id = %s", (sid,)
+    ).fetchone()
+    assert row[0] == "finished" and row[1] is not None and row[3] is not None
+    file_row = rw.execute(
+        "SELECT status, scan_status, sha256, size FROM files WHERE id = %s", (str(row[1]),)
+    ).fetchone()
+    assert file_row[0] == "ready"  # structural scan passed, clamav off
+    assert file_row[2] == row[2] and file_row[3] == len(payload)
+    assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 1
+    assert rw.execute("SELECT ref_count FROM objects").fetchone()[0] == 1
+    scans = rw.execute("SELECT count(*) FROM events WHERE type = 'file.scan'").fetchone()[0]
+    assert scans == 1  # no duplicate task publication on redelivery
+    assert data.is_file()  # tusd original kept for HEAD/termination
+    assert not (storage_root / "staging" / "uploads" / f"{sid}.handoff").exists()
+
+
+def test_finish_size_mismatch_fails_closed(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+) -> None:
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    sid = _create_session(auth, token, app, 100)
+    (storage_root / "staging" / "uploads" / sid).write_bytes(b"x" * 101)
+
+    async def scenario() -> None:
+        async with _client(app) as client:
+            resp = await _call(client, _hook("pre-finish", sid), token)
+            body = json.loads(resp.json()["HTTPResponse"]["Body"])
+            assert body["error"]["code"] == "conflict"
+            assert resp.json()["HTTPResponse"]["StatusCode"] == 409
+
+    asyncio.run(scenario())
+    row = rw.execute("SELECT status, file_id FROM upload_sessions WHERE id = %s", (sid,)).fetchone()
+    assert row[0] == "active" and row[1] is None
+    assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 0
+
+
+def test_terminate_cancels_idempotent_and_spares_published(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+) -> None:
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    sid = _create_session(auth, token, app, 10)
+    uploads = storage_root / "staging" / "uploads"
+    (uploads / sid).write_bytes(b"partial")
+    (uploads / f"{sid}.info").write_text("{}")
+
+    async def scenario() -> None:
+        async with _client(app) as client:
+            for _ in range(2):
+                resp = await _call(client, _hook("post-terminate", sid), token)
+                assert resp.status_code == 200
+
+    asyncio.run(scenario())
+    assert (
+        rw.execute("SELECT status FROM upload_sessions WHERE id = %s", (sid,)).fetchone()[0]
+        == "cancelled"
+    )
+    assert not (uploads / sid).exists()
+    assert not (uploads / f"{sid}.info").exists()
+
+    # Terminating a FINISHED upload never touches the published file.
+    payload = _png_bytes(5, 5)
+    sid2 = _create_session(auth, token, app, len(payload))
+    (uploads / sid2).write_bytes(payload)
+
+    async def finish_then_terminate() -> None:
+        async with _client(app) as client:
+            await _call(client, _hook("pre-finish", sid2), token)
+            await _call(client, _hook("post-terminate", sid2), token)
+
+    asyncio.run(finish_then_terminate())
+    row = rw.execute(
+        "SELECT status, file_id FROM upload_sessions WHERE id = %s", (sid2,)
+    ).fetchone()
+    assert row[0] == "finished"
+    assert (
+        rw.execute("SELECT status FROM files WHERE id = %s", (str(row[1]),)).fetchone()[0]
+        == "ready"
+    )
+
+
+def test_status_endpoint_owner_foreign_admin(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+) -> None:
+    sid = _create_session(f"Bearer {_mint(jwt_secret, user_id)}", token, app, 77)
+    other = rw.execute(
+        "INSERT INTO users (username, password_hash, role) "
+        "VALUES ('other3', 'x', 'user') RETURNING id"
+    ).fetchone()[0]
+
+    async def scenario() -> None:
+        async with _client(app) as client:
+            resp = await client.get(
+                f"/api/v1/uploads/{sid}",
+                headers={"Authorization": f"Bearer {_mint(jwt_secret, user_id)}"},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == "active" and body["offset"] == 0
+            assert body["file_id"] is None and body["scan_status"] is None
+            resp = await client.get(
+                f"/api/v1/uploads/{sid}",
+                headers={"Authorization": f"Bearer {_mint(jwt_secret, str(other), 'user')}"},
+            )
+            assert resp.status_code == 404  # foreign id never leaks
+            resp = await client.get(f"/api/v1/uploads/{sid}")
+            assert resp.status_code == 401
+            resp = await client.get(f"/api/v1/uploads/{uuid.uuid4()}")
+            assert resp.status_code == 401
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_finish_and_terminate_consistent(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+) -> None:
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    for _ in range(5):
+        payload = _png_bytes(4, 4)
+        sid = _create_session(auth, token, app, len(payload))
+        (storage_root / "staging" / "uploads" / sid).write_bytes(payload)
+        barrier = threading.Barrier(2, timeout=30)
+        errors: list[Exception] = []
+
+        def worker(
+            type_: str,
+            sid: str = sid,
+            barrier: threading.Barrier = barrier,
+            errors: list[Exception] = errors,
+        ) -> None:
+            async def call() -> None:
+                async with _client(app) as client:
+                    barrier.wait()
+                    resp = await _call(client, _hook(type_, sid), token)
+                    assert resp.status_code == 200
+
+            try:
+                asyncio.run(call())
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker, args=("pre-finish",)),
+            threading.Thread(target=worker, args=("post-terminate",)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        assert not errors, errors
+        row = rw.execute(
+            "SELECT status, file_id FROM upload_sessions WHERE id = %s", (sid,)
+        ).fetchone()
+        if row[0] == "finished":
+            assert row[1] is not None
+            assert rw.execute("SELECT status FROM files WHERE id = %s", (str(row[1]),)).fetchone()[
+                0
+            ] in ("ready", "quarantined")
+        else:
+            assert row[0] == "cancelled" and row[1] is None
+
+
+def test_cleanup_skips_session_locked_by_finish(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+) -> None:
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    payload = _png_bytes(6, 6)
+    sid = _create_session(auth, token, app, len(payload))
+    uploads = storage_root / "staging" / "uploads"
+    (uploads / sid).write_bytes(payload)
+    rw.execute(
+        "UPDATE upload_sessions SET expires_at = now() - interval '1 hour' WHERE id = %s", (sid,)
+    )
+    service = app.state.upload_service  # type: ignore[attr-defined]
+    finish_started = threading.Event()
+    release_finish = threading.Event()
+    real_promote = service.storage.promote
+
+    def gated_promote(*args: object, **kwargs: object) -> object:
+        finish_started.set()
+        assert release_finish.wait(timeout=30)
+        return real_promote(*args, **kwargs)
+
+    service.storage.promote = gated_promote  # type: ignore[method-assign]
+    errors: list[Exception] = []
+
+    def finish_worker() -> None:
+        async def call() -> None:
+            async with _client(app) as client:
+                resp = await _call(client, _hook("pre-finish", sid), token)
+                assert resp.status_code == 200
+
+        try:
+            asyncio.run(call())
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=finish_worker)
+    t.start()
+    assert finish_started.wait(timeout=30)
+    # finish holds the session row lock: cleanup must NOT expire the session.
+    report = service.storage.cleanup_staging()
+    assert f"session_expired:{sid}" not in report.details
+    release_finish.set()
+    t.join(timeout=60)
+    assert not errors, errors
+    service.storage.promote = real_promote  # type: ignore[method-assign]
+    row = rw.execute("SELECT status, file_id FROM upload_sessions WHERE id = %s", (sid,)).fetchone()
+    assert row[0] == "finished" and row[1] is not None
+    # Published object survives; stale staging original is cleaned afterwards.
+    assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 1
+    service.storage.cleanup_staging()
+    assert not (uploads / sid).exists()
+    assert rw.execute("SELECT count(*) FROM objects").fetchone()[0] == 1
+
+
+def test_finish_recovers_from_leftover_handoff(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+) -> None:
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    payload = _png_bytes(7, 7)
+    sid = _create_session(auth, token, app, len(payload))
+    uploads = storage_root / "staging" / "uploads"
+    (uploads / sid).write_bytes(payload)
+    os.link(uploads / sid, uploads / f"{sid}.handoff")  # crashed previous attempt
+
+    async def scenario() -> None:
+        async with _client(app) as client:
+            resp = await _call(client, _hook("pre-finish", sid), token)
+            assert resp.status_code == 200
+
+    asyncio.run(scenario())
+    assert (
+        rw.execute("SELECT status FROM upload_sessions WHERE id = %s", (sid,)).fetchone()[0]
+        == "finished"
+    )
+    assert not (uploads / f"{sid}.handoff").exists()
+
+
+def test_expired_session_cleanup_and_status_check_constraint(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    storage_root: Path,
+) -> None:
+    service = app.state.upload_service  # type: ignore[attr-defined]
+    uploads = storage_root / "staging" / "uploads"
+    expired_id = str(uuid.uuid4())
+    fresh_id = str(uuid.uuid4())
+    for sid, age in ((expired_id, "-2 hours"), (fresh_id, "2 hours")):
+        rw.execute(
+            "INSERT INTO upload_sessions (id, user_id, file_name, status, expires_at) "
+            "VALUES (%s, %s, 'f.bin', 'active', now() + %s::interval)",
+            (sid, user_id, age),
+        )
+        (uploads / sid).write_bytes(b"data")
+        (uploads / f"{sid}.info").write_text("{}")
+        (uploads / f"{sid}.handoff").write_bytes(b"data")
+    report = service.storage.cleanup_staging()
+    assert f"session_expired:{expired_id}" in report.details
+    assert (
+        rw.execute("SELECT status FROM upload_sessions WHERE id = %s", (expired_id,)).fetchone()[0]
+        == "expired"
+    )
+    for suffix in ("", ".info", ".handoff"):
+        assert not (uploads / f"{expired_id}{suffix}").exists()
+        assert (uploads / f"{fresh_id}{suffix}").exists()
+    # Idempotent re-run.
+    report2 = service.storage.cleanup_staging()
+    assert f"session_expired:{expired_id}" not in report2.details
+    # Migration 0002: invalid status is rejected by the database.
+    with pytest.raises(psycopg.errors.CheckViolation):
+        rw.execute(
+            "INSERT INTO upload_sessions (id, user_id, file_name, status, expires_at) "
+            "VALUES (%s, %s, 'x', 'bogus', now())",
+            (str(uuid.uuid4()), user_id),
+        )

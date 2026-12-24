@@ -129,7 +129,13 @@ class File(Base):
 
 class UploadSession(Base):
     __tablename__ = "upload_sessions"
-    __table_args__ = (Index("ix_upload_active", "status", "expires_at"),)
+    __table_args__ = (
+        Index("ix_upload_active", "status", "expires_at"),
+        CheckConstraint(
+            "status IN ('active', 'finished', 'cancelled', 'expired')",
+            name="ck_upload_sessions_status",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")

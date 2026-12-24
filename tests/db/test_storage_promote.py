@@ -305,3 +305,61 @@ def test_complete_promote_recovery(
     ).fetchone()
     assert row is not None and row[0] == "ready" and row[1] is not None
     assert rw.execute("SELECT ref_count FROM objects WHERE id = %s", (row[1],)).fetchone()[0] == 1
+
+
+def test_quarantine_link_tolerates_concurrent_winner(
+    sm: object, user_id: str, clamav_mode: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TOCTOU: the shared quarantine entry appears between exists() and link()."""
+    import app.storage.service as storage_service
+
+    manager = sm  # type: ignore[assignment]
+    payload = _png_bytes(41, 41)
+    source = _stage(manager, payload)
+    sha = hashlib.sha256(payload).hexdigest()
+    quarantine_path = manager.store.quarantine_path(sha)
+    real_link = storage_service.os.link
+    calls = {"n": 0}
+
+    def racy_link(src: object, dst: object, *args: object, **kwargs: object) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Another promote wins the race right before our link.
+            real_link(src, dst, *args, **kwargs)
+            raise FileExistsError(str(dst))
+        real_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(storage_service.os, "link", racy_link)
+    manager._link_into_quarantine(source, quarantine_path)
+    assert calls["n"] == 1  # retry resolved via the existing entry
+    assert quarantine_path.is_file()
+
+
+def test_quarantine_link_tolerates_entry_unlinked_concurrently(
+    sm: object, user_id: str, clamav_mode: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TOCTOU: the shared quarantine entry is unlinked between exists() and stat()."""
+    manager = sm  # type: ignore[assignment]
+    payload = _png_bytes(42, 42)
+    source_a = _stage(manager, payload)
+    source_b = _stage(manager, payload)
+    sha = hashlib.sha256(payload).hexdigest()
+    quarantine_path = manager.store.quarantine_path(sha)
+    quarantine_path.parent.mkdir(parents=True, exist_ok=True)
+    quarantine_path.write_bytes(payload)  # entry from a concurrent promote
+
+    real_stat = Path.stat
+    state = {"raced": False}
+
+    def vanishing_stat(self: Path, *args: object, **kwargs: object) -> object:
+        if self == quarantine_path and not state["raced"]:
+            state["raced"] = True
+            quarantine_path.unlink()  # concurrent promote finished and cleaned up
+            raise FileNotFoundError(str(self))
+        return real_stat(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "stat", vanishing_stat)
+    manager._link_into_quarantine(source_b, quarantine_path)
+    assert state["raced"]
+    assert quarantine_path.is_file()  # re-created on retry
+    assert source_a.is_file()

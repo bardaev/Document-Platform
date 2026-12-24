@@ -30,12 +30,17 @@ class ClamavResult:
 class ClamavScanner(Protocol):
     def scan_file(self, path: Path) -> ClamavResult: ...
 
+    def ping(self) -> bool: ...
+
 
 class ClamdUnavailable(ClamavScanner):
     """Placeholder-free honest scanner: reports unavailability, never 'clean'."""
 
     def scan_file(self, path: Path) -> ClamavResult:
         return ClamavResult(status="error", detail="clamd not configured/unavailable")
+
+    def ping(self) -> bool:
+        return False
 
 
 class ClamdInstreamClient:
@@ -45,6 +50,15 @@ class ClamdInstreamClient:
         self.host = host
         self.port = port
         self.timeout = timeout
+
+    def ping(self) -> bool:
+        """clamd zPING -> PONG (admission availability check, stage 4)."""
+        try:
+            with socket.create_connection((self.host, self.port), timeout=5) as sock:
+                sock.sendall(b"zPING\0")
+                return sock.recv(64).strip() == b"PONG"
+        except OSError:
+            return False
 
     def scan_file(self, path: Path) -> ClamavResult:
         try:

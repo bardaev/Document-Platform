@@ -12,6 +12,30 @@
 ### Planned
 - Этапы 5–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.5.0] - 2026-12-24
+
+### Added — ЭТАП 5.1: Authentication Core (ветка `stage/5.1-authentication-core`, D-045)
+- **Пароли (D-007, SECURITY §4):** `app/auth/passwords.py` — Argon2id (m=65536 КиБ, t=3, p=4, salt 16 B, hash 32 B), прозрачный rehash при login, dummy-проверка при неизвестном пользователе (анти-enumeration), политика 12–1024 символов, не пустой/не тривиальный; пароли/хеши не логируются.
+- **JWT keyring и kid (SECURITY §5, D-045):** `JwtKeyring` + `load_jwt_keyring` (`DP_JWT_KID` default `v1`; опциональные `DP_JWT_PREVIOUS_KID`/`DP_JWT_PREVIOUS_SECRET_FILE` — только верификация); `kid` в header и claims; неизвестный/отсутствующий/несогласованный kid → 401; алгоритм фиксирован HS256; новые токены — текущим ключом; невалидная конфигурация keyring → fail-closed 503. Инвалидация access после смены пароля через существующий `users.password_changed_at` (`iat < password_changed_at` → 401; выдача ставит `iat = max(now, ceil(password_changed_at))`; PyJWT future-iat заменён явным правилом). Процедура ротации обновлена в DEPLOYMENT §8.
+- **Login и brute-force (SECURITY §10):** `POST /api/v1/auth/login` (JSON-only 415, Origin-проверка, cookie `dp_refresh` HttpOnly/SameSite=Strict/Path=/api/v1/auth/Max-Age 30 дней/Secure по `DP_COOKIE_SECURE`); ответ `{access_token, token_type, expires_in:900, user}`; неразличимые 401 для «нет пользователя»/«неверный пароль»/неактивного; lockout в PostgreSQL под `SELECT … FOR UPDATE` на строке users: после 5 неудач 15 мин × 2^(n-5), cap 24 ч; заблокированный login → 429 `rate_limited` + `Retry-After` (счётчик не растёт); успешный вход сбрасывает счётчики; аудит `auth.login` (success/failure) и `auth.lockout`.
+- **Refresh rotation и reuse detection (SECURITY §6):** `POST /api/v1/auth/refresh` — транзакция с `SELECT … FOR UPDATE` токена: старый → `revoked(rotated)`, новый child (тот же `family_id`, `parent_id`), коммит ДО выдачи; сырой токен только в cookie, в БД SHA-256; предъявление ротированного/отозванного → отзыв всего семейства (`reuse_detected`), аудит `auth.refresh_reuse`, 401; истёкший → 401; неактивный/заблокированный пользователь → отзыв семейства; конкурентный refresh: один успешен, второй инициирует reuse-отзыв семейства.
+- **Сессии и logout:** `POST /api/v1/auth/logout` (cookie+JWT, идемпотентный, аудит только при фактическом отзыве), `GET /api/v1/auth/sessions` (семейства refresh_tokens: family_id, created_at, ip, user_agent, current по dp_refresh cookie), `DELETE /api/v1/auth/sessions/{family_id}` (только своё, иначе 404; аудит `session.revoke`); `GET /api/v1/auth/me` (`{id, username, role, created_at, quota}`); смена пароля `POST /api/v1/auth/password` (проверка текущего, политика, отзыв всех семейств, password_changed_at, аудит `password.change`, 204); auth-эндпоинты управления принимают только JWT (ApiKey → 403).
+- **CSRF (SECURITY §12):** refresh/logout/password требуют `X-Requested-With: dp` + Origin/Referer против Host (same-origin) или `security.cors.allowed_origins` (иначе 403); login — `application/json` (415) + Origin; cookie Secure конфигурируем.
+- **WS-ticket (SECURITY §8, D-045):** изолированный `WsTicketStore` на `redis-py` 6.4.0 asyncio (только tickets): ключ `ticket:<sha256>`, значение `{user_id, role}`, `SET … EX 30 NX`, погашение атомарным `GETDEL`; `POST /api/v1/auth/ws-ticket` → `{ticket, expires_in: 30}`; недоступность Redis/таймаут → fail-closed 503; конфиг `DP_REDIS_HOST/PORT/PASSWORD_FILE/TIMEOUT_S`; в compose api смонтирован существующий secret `redis_password` (base+test), test-профиль `DP_COOKIE_SECURE=false`. Redeem-функция готова для WS/SSE gateway этапа 8.
+- **Аудит:** `recorder.record` расширен опциональными `ip`/`user_agent` (аддитивно); события без паролей/хешей/JWT/refresh-токенов/cookie/ticket/ключей.
+- **Тесты:** +20 unit backend (Argon2id/политика/rehash/логи; keyring/kid/previous-key/iat/role/expired/forged; lockout-прогрессия/cap; WsTicketStore NX/TTL/одноразовость/fail-closed на fake-Redis; cookie Secure/истечение; OpenAPI auth-маршруты); +25 integration на реальном PG17 + реальном Redis 7.4 (полный набор сценариев 14: login/lockout/конкурентные попытки, refresh rotation/reuse/конкурентный refresh/rollback, logout/sessions/IDOR, смена пароля + инвалидация access, CSRF/Origin, ws-ticket: GETDEL/версия, TTL, одноразовость, конкурентное потребление, NX, Redis down → 503). Существующие тесты этапа 4 переведены на keyring (kid).
+- **Конфигурация/зависимости:** `redis==6.4.0` (exact pin + lock; asyncio WS-ticket only), `DP_JWT_KID`, `DP_JWT_PREVIOUS_KID`, `DP_JWT_PREVIOUS_SECRET_FILE`, `DP_COOKIE_SECURE`, `DP_AUTH_ACCESS_TTL_MINUTES` (15), `DP_AUTH_REFRESH_TTL_DAYS` (30), `DP_AUTH_WS_TICKET_TTL_S` (30), `DP_REDIS_{HOST,PORT,PASSWORD_FILE,TIMEOUT_S}`; `.env.example` обновлён. Миграций БД нет (все поля существовали). Версия приложения 0.5.0.
+- **Документация:** D-045 (+ журнал, реестр #16), SECURITY §4/§5/§6/§8/§10/§12, API_SPEC §4.1 (уточнения контракта), DEPLOYMENT §8 (ротация JWT), TESTING §2.3, IMPLEMENTATION_PLAN (статус 5.1).
+
+### Verified (фактически выполнено локально 2026-12-24)
+- backend: pytest **181/181** ✓, ruff ✓, format ✓ (147 файлов), mypy strict ✓ (76 файлов).
+- DB (реальный PG17 + реальный Redis 7.4): `make test-db` **138/138** ✓ (+25 новых).
+- tus e2e (реальный tusd+Caddy): `make test-tus` **11/11** ✓; load: **3/3** ✓ (tusd peak 31.78 MiB/512 MiB); restarts (локально): **3/3** ✓.
+- FS: `make test-fs` 7/7 ✓; `make test-storage-large` 1/1 ✓.
+- Coverage (combine host+container): storage **90%** (≥85) ✓; backend **90%** (≥80) ✓.
+- infra: **45/45** ✓; frontend: eslint/tsc/vitest 9/9/build ✓; gitleaks: no leaks ✓; OpenAPI auth-маршруты ✓.
+- Следующие подэтапы (5.2+ RBAC, API keys CRUD, Users Admin, File Manager, Audit Manager, Admin API) не затрагивались; rate limiting (Redis token-bucket) — вне scope 5.1.
+
 ## [0.4.2] - 2026-12-24
 
 ### Fixed — ЭТАП 4: cleanup finished-сессий vs синхронный pre-finish (ветка `stage/4-tus-uploads`, D-043/D-044 без изменений)

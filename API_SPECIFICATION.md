@@ -98,7 +98,9 @@
 | POST | `/auth/api-keys` | Создать ключ | `{name, scopes[], expires_at?}` | 201 `{...key, secret}` — secret показывается один раз |
 | DELETE | `/auth/api-keys/{id}` | Отозвать ключ | — | 204 |
 
-Login rate limit: 5/мин на IP+username; блокировки — SECURITY.md §6. Cookie refresh: `dp_refresh`, HttpOnly, Secure, SameSite=Strict, Path=`/api/v1/auth`, Max-Age 30 дней.
+Login rate limit: 5/мин на IP+username; блокировки — SECURITY.md §10. Cookie refresh: `dp_refresh`, HttpOnly, Secure, SameSite=Strict, Path=`/api/v1/auth`, Max-Age 30 дней.
+
+Уточнения этапа 5.1 (D-045): `login` — только `Content-Type: application/json` (иначе 415 `unsupported_media_type`); объект `user` = `{id, username, role, created_at}`; заблокированный аккаунт → 429 `rate_limited` + `Retry-After` (ошибки «неверный пароль»/«нет пользователя» неразличимы — 401 `unauthorized`); `/auth/me` → `{id, username, role, created_at, quota}` (`quota` = `quota.user_bytes`, int|null); неверный `current_password` при смене → 400 `validation_error`; refresh/logout/password требуют заголовок `X-Requested-With: dp` и проверку Origin/Referer (иначе 403 `forbidden`); сессии — семейства `refresh_tokens` (`current` определяется по предъявленной `dp_refresh` cookie); `DELETE /auth/sessions/{family_id}` для чужой/несуществующей сессии → 404; `POST /auth/ws-ticket` → `{ticket, expires_in: 30}` (погашение — WS/SSE gateway этапа 8, атомарный GETDEL); auth-эндпоинты управления (me/password/sessions/ws-ticket) принимают только JWT (ApiKey → 403).
 
 ### 4.2 Users (admin)
 

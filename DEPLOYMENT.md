@@ -277,7 +277,7 @@ Restart policy: `unless-stopped`; healthcheck-зависимости через 
 ## 8. Операционные процедуры
 
 - **Перезапуск сервиса**: `docker compose restart <svc>`; worker — drain (перестать принимать, дождаться текущих) через maintenance-режим при обновлении.
-- **Ротация JWT**: добавить новый kid в secrets → rolling restart api → старый kid удалить через 15 мин.
+- **Ротация JWT (D-045)**: сгенерировать новый секрет в новый файл секрета → задать его текущим (`DP_JWT_KID=<new>`, `DP_JWT_SECRET_FILE=<new file>`), старый перевести в предыдущие (`DP_JWT_PREVIOUS_KID=<old>`, `DP_JWT_PREVIOUS_SECRET_FILE=<old file>`) → rolling restart api → через ≥15 мин (все access истекли) убрать предыдущий ключ и удалить старый файл. Новые токены всегда подписываются текущим ключом; неизвестный kid → 401. Секреты — только файлами, значения не логируются.
 - **Обновление сертификатов**: Caddy ACME автоматически (public); internal CA — перевыпуск по инструкции.
 - **Бэкап/восстановление**: BACKUP_RESTORE.md (локальный + обязательный offsite); перед обновлением — pre_update набор.
 - **Обновление версии**: UPDATE_MANAGEMENT.md §3.

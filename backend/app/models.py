@@ -14,6 +14,7 @@ from app.jobs import models as jobs_models
 from app.plugins import models as plugins_models
 from app.resources import models as resources_models
 from app.storage import models as storage_models
+from app.users import models as users_models
 
 __all__ = [
     "Base",
@@ -27,6 +28,7 @@ __all__ = [
     "plugins_models",
     "resources_models",
     "backup_models",
+    "users_models",
 ]
 
 target_metadata = Base.metadata

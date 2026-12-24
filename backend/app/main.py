@@ -40,6 +40,7 @@ from app.storage.scan.clamav import ClamdInstreamClient, ClamdUnavailable
 from app.storage.service import StorageManager
 from app.uploads.router import build_uploads_router
 from app.uploads.service import UploadService
+from app.users.router import build_users_router
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +149,7 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
     app.include_router(build_health_router(resolved))
     app.include_router(build_uploads_router())
     app.include_router(build_auth_router())
+    app.include_router(build_users_router())
     return app
 
 

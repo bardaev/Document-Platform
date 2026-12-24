@@ -1392,3 +1392,70 @@ def test_pre_create_api_key_parallel_requests_update_safely(
     updated = _last_used(rw, key_id)
     assert updated is not None and updated > old
     assert rw.execute("SELECT count(*) FROM upload_sessions").fetchone()[0] == 5
+
+
+def test_user_quota_override_used_by_pre_create_and_finish(
+    app: object,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+) -> None:
+    """Effective quota = user_quotas override, else global settings value."""
+    auth = f"Bearer {_mint(jwt_secret, user_id)}"
+    _set_quota(rw, 5000)
+    rw.execute("INSERT INTO user_quotas (user_id, user_bytes) VALUES (%s, 1000)", (user_id,))
+
+    async def pre_create(size: int, *, deferred: bool = False) -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(
+                client,
+                _hook("pre-create", size=size, auth=auth, deferred=deferred),
+                token,
+            )
+
+    # Override 1000 is stricter than global 5000 and enforced at pre-create.
+    rejected = asyncio.run(pre_create(1001)).json()
+    assert rejected["RejectUpload"] is True
+    assert rejected["HTTPResponse"]["StatusCode"] == 429
+    body = json.loads(rejected["HTTPResponse"]["Body"])
+    assert body["error"]["code"] == "quota_exceeded"
+    assert body["error"]["details"] == {"quota_bytes": 1000, "used_bytes": 0}
+
+    # Removing the override falls back to the global default 5000.
+    rw.execute("DELETE FROM user_quotas WHERE user_id = %s", (user_id,))
+    allowed = asyncio.run(pre_create(1001))
+    assert allowed.status_code == 200
+    assert allowed.json().get("RejectUpload", False) is False
+    first_id = str(allowed.json()["ChangeFileInfo"]["ID"])
+    rw.execute("UPDATE upload_sessions SET status = 'cancelled' WHERE id = %s", (first_id,))
+
+    # Deferred-length finish also enforces the per-user override (100).
+    rw.execute("INSERT INTO user_quotas (user_id, user_bytes) VALUES (%s, 100)", (user_id,))
+    deferred = asyncio.run(pre_create(0, deferred=True))
+    assert deferred.json().get("RejectUpload", False) is False
+    deferred_id = str(deferred.json()["ChangeFileInfo"]["ID"])
+    payload = _png_bytes(150, 500)
+    assert len(payload) > 100
+    (storage_root / "staging" / "uploads" / deferred_id).write_bytes(payload)
+
+    async def pre_finish() -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(
+                client,
+                _hook("pre-finish", deferred_id, size=len(payload), auth=auth),
+                token,
+            )
+
+    denied = asyncio.run(pre_finish()).json()
+    assert denied["HTTPResponse"]["StatusCode"] == 429
+    assert "quota_exceeded" in denied["HTTPResponse"]["Body"]
+    assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 0
+
+    rw.execute("DELETE FROM user_quotas WHERE user_id = %s", (user_id,))
+    finished = asyncio.run(pre_finish())
+    assert finished.status_code == 200
+    assert finished.json().get("HTTPResponse") is None
+    assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 1

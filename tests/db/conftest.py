@@ -34,6 +34,7 @@ DOMAIN_TABLES = [
     "objects",
     "refresh_tokens",
     "api_keys",
+    "user_quotas",
     "backups",
     "plugin_versions",
     "plugins",

@@ -153,6 +153,12 @@ def test_every_api_route_is_explicitly_classified() -> None:
         ("/api/v1/auth/api-keys", "POST"),
         ("/api/v1/auth/api-keys/{key_id}", "DELETE"),
         ("/api/v1/uploads/{upload_id}", "GET"),
+        ("/api/v1/users", "GET"),
+        ("/api/v1/users", "POST"),
+        ("/api/v1/users/{user_id}", "GET"),
+        ("/api/v1/users/{user_id}", "PATCH"),
+        ("/api/v1/users/{user_id}", "DELETE"),
+        ("/api/v1/users/{user_id}/unlock", "POST"),
     }
     actual: set[tuple[str, str]] = set()
     for path, operations in schema["paths"].items():

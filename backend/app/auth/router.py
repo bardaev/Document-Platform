@@ -46,6 +46,7 @@ from app.core.config import Settings
 from app.core.errors import _envelope
 from app.core.request_context import get_request_id
 from app.core.settings_repo import get_setting
+from app.users.quota import effective_user_bytes
 
 COOKIE_NAME = "dp_refresh"
 COOKIE_PATH = "/api/v1/auth"
@@ -53,7 +54,7 @@ CSRF_HEADER = "X-Requested-With"
 CSRF_VALUE = "dp"
 
 
-def _client_meta(request: Request) -> flows.RequestMeta:
+def client_meta(request: Request) -> flows.RequestMeta:
     forwarded = request.headers.get("x-forwarded-for", "")
     candidate = forwarded.split(",")[0].strip()
     if not candidate and request.client is not None:
@@ -149,7 +150,7 @@ def _csrf_error(request: Request, session: Session, *, require_header: bool) -> 
     return None
 
 
-def _error_response(exc: flows.AuthFlowError) -> JSONResponse:
+def error_response(exc: flows.AuthFlowError) -> JSONResponse:
     response = _envelope(exc.status, exc.code, exc.message, exc.details)
     if exc.retry_after is not None:
         response.headers["Retry-After"] = str(exc.retry_after)
@@ -214,7 +215,7 @@ def build_auth_router() -> APIRouter:
             body = LoginRequest.model_validate_json(await request.body())
         except (ValueError, TypeError):
             return _envelope(400, "validation_error", "Request validation failed")
-        meta = _client_meta(request)
+        meta = client_meta(request)
 
         def work() -> JSONResponse:
             with factory() as session:
@@ -232,7 +233,7 @@ def build_auth_router() -> APIRouter:
                         refresh_ttl_days=settings.auth_refresh_ttl_days,
                     )
                 except flows.AuthFlowError as exc:
-                    return _error_response(exc)
+                    return error_response(exc)
                 payload = LoginResponse(
                     access_token=result.access_token,
                     expires_in=result.expires_in,
@@ -254,7 +255,7 @@ def build_auth_router() -> APIRouter:
         keyring, factory, settings, _store = _state(request)
         if keyring is None or factory is None or settings is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
-        meta = _client_meta(request)
+        meta = client_meta(request)
         raw_cookie = request.cookies.get(COOKIE_NAME)
 
         def work() -> JSONResponse:
@@ -272,7 +273,7 @@ def build_auth_router() -> APIRouter:
                         refresh_ttl_days=settings.auth_refresh_ttl_days,
                     )
                 except flows.AuthFlowError as exc:
-                    response = _error_response(exc)
+                    response = error_response(exc)
                     if exc.status == 401:
                         _clear_refresh_cookie(response, settings)
                     return response
@@ -293,7 +294,7 @@ def build_auth_router() -> APIRouter:
         _keyring, factory, settings, _store = _state(request)
         if factory is None or settings is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
-        meta = _client_meta(request)
+        meta = client_meta(request)
         raw_cookie = request.cookies.get(COOKIE_NAME)
 
         def work() -> JSONResponse | Response:
@@ -327,13 +328,12 @@ def build_auth_router() -> APIRouter:
                 user = session.get(User, principal.user_id)
                 if user is None or not user.is_active:
                     return _envelope(401, "unauthorized", "Invalid credentials")
-                quota = get_setting(session, "quota.user_bytes", None)
                 payload = MeResponse(
                     id=user.id,
                     username=user.username,
                     role=user.role,
                     created_at=user.created_at,
-                    quota=int(quota) if quota is not None else None,
+                    quota=effective_user_bytes(session, user.id),
                 )
                 return JSONResponse(status_code=200, content=payload.model_dump(mode="json"))
 
@@ -348,7 +348,7 @@ def build_auth_router() -> APIRouter:
         _keyring, factory, settings, _store = _state(request)
         if factory is None or settings is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
-        meta = _client_meta(request)
+        meta = client_meta(request)
 
         def work() -> Response:
             with factory() as session:
@@ -364,7 +364,7 @@ def build_auth_router() -> APIRouter:
                         meta=meta,
                     )
                 except flows.AuthFlowError as exc:
-                    return _error_response(exc)
+                    return error_response(exc)
                 response = Response(status_code=204)
                 _clear_refresh_cookie(response, settings)
                 return response
@@ -415,7 +415,7 @@ def build_auth_router() -> APIRouter:
         _keyring, factory, settings, _store = _state(request)
         if factory is None or settings is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
-        meta = _client_meta(request)
+        meta = client_meta(request)
         raw_cookie = request.cookies.get(COOKIE_NAME)
 
         def work() -> Response:
@@ -429,7 +429,7 @@ def build_auth_router() -> APIRouter:
                         current_refresh_raw=raw_cookie,
                     )
                 except flows.AuthFlowError as exc:
-                    return _error_response(exc)
+                    return error_response(exc)
                 response = Response(status_code=204)
                 if was_current:
                     _clear_refresh_cookie(response, settings)
@@ -501,7 +501,7 @@ def build_auth_router() -> APIRouter:
             body = ApiKeyCreateRequest.model_validate_json(await request.body())
         except (ValidationError, ValueError, TypeError):
             return _envelope(400, "validation_error", "Request validation failed")
-        meta = _client_meta(request)
+        meta = client_meta(request)
 
         def work() -> JSONResponse:
             with factory() as session:
@@ -515,7 +515,7 @@ def build_auth_router() -> APIRouter:
                         meta=meta,
                     )
                 except flows.AuthFlowError as exc:
-                    return _error_response(exc)
+                    return error_response(exc)
                 payload = ApiKeyCreatedResponse(
                     id=row.id,
                     name=row.name,
@@ -541,14 +541,14 @@ def build_auth_router() -> APIRouter:
         _keyring, factory, _settings, _store = _state(request)
         if factory is None:
             return _envelope(503, "service_unavailable", "Authentication is not configured")
-        meta = _client_meta(request)
+        meta = client_meta(request)
 
         def work() -> Response:
             with factory() as session:
                 try:
                     api_keys.revoke_api_key(session, principal=principal, key_id=key_id, meta=meta)
                 except flows.AuthFlowError as exc:
-                    return _error_response(exc)
+                    return error_response(exc)
                 return Response(status_code=204)
 
         return await run_in_threadpool(work)

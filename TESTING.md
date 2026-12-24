@@ -56,13 +56,21 @@ CI job `database` выполняет `make test-db` на ubuntu-runner (Docker �
 
 | Команда | Что выполняет |
 |---------|---------------|
-| `make test` | unit backend (141 тест: +67 storage — hashing/sanitize имён, streaming/objects/seal (включая верификацию содержимого и атомарность preview), scan-сигнатуры/структурные проверки/clamd-фейк, workdir/preview, service-обёртки) + frontend vitest (9) |
-| `make test-db` | self-contained прогон на реальном PG17: поднимаются **только postgres/redis/api** (Caddy DB-тестам не нужен; host-порты 80/443 не публикуются — на GitHub runner они заняты) → db-roles → migrate → `tests/db` внутри api-контейнера (88 тестов: +42 storage — promote/дедуп/lifecycle, GC grace, детерминированные гонки GC/promote и lock-протокола (advisory per-SHA, окно orphan-cleanup, обновление identity map при повторном SELECT), integrity (sample-защита), trash retention, сироты, preview, recovery-целостность, large streaming) → down -v; собирает покрытие контейнера (`.coverage.container`). Полный test-profile с Caddy проверяет локальный infra-smoke (`make test-infra`) |
+| `make test` | unit backend (161 тест: +67 storage, +20 auth/uploads этапа 4 — JWT/ApiKey-верификация (вкл. обязательный role-claim и сверку с ролью в БД), internal-token, схемы tusd-hooks) + frontend vitest (9) |
+| `make test-db` | self-contained прогон на реальном PG17: поднимаются **только postgres/redis/api** (Caddy DB-тестам не нужен; host-порты 80/443 не публикуются — на GitHub runner они заняты) → db-roles → migrate → `tests/db` внутри api-контейнера (113 тестов: storage promote/дедуп/lifecycle, GC grace, детерминированные гонки GC/promote и lock-протокола, integrity sample-защита, trash retention, сироты, preview, recovery, large streaming, гонки quarantine-линка (EEXIST/удаление между exists и stat); +23 uploads/hooks этапа 4 — admission-отказы, offset, finish→quarantine+outbox, идемпотентность, terminate, конкурентные finish/terminate/cleanup, crash-handoff, CHECK-статусов, атомарность квот при конкурентном pre-create, резервы активных сессий и deferred-length, ожидание конкурентного pre-finish синхронного scan, ошибка/повтор scan и recovery, ожидание cleanup'ом активного pre-finish (flock; handoff не удаляется), конкурентный/повторный cleanup active/finished/cancelled, cleanup между ошибкой scan и recovery) → down -v; собирает покрытие контейнера (`.coverage.container`). Полный test-profile с Caddy проверяет локальный infra-smoke (`make test-infra`) |
 | `make test-fs` | host FS-интеграция `tests/fs` (7: rename/EXDEV/права/recovery/symlinks) |
 | `make test-storage-large` | 1 GiB streaming/RAM-тест (плоский RSS, disk-backed `/var/tmp`) |
-| `make coverage-gate` | combine host unit + container DB (`.coveragerc` paths); gates: storage ≥85% (факт 90%), backend суммарно ≥80% (факт 90%) |
+| `make coverage-gate` | combine host unit + container DB (`.coveragerc` paths); gates: storage ≥85%, backend суммарно ≥80% |
 
-CI: job `backend` дополнительно гоняет `tests/fs` (включая 1 GiB); job `database` — `make test-db` + `make coverage-gate`; lint покрывает `tests/fs`.
+### 2.4 Фактические команды этапа 4 (tus, реализовано 2026-12-24)
+
+| Команда | Что выполняет |
+|---------|---------------|
+| `make test-tus` | e2e против **реального tusd 2.5 + Caddy + API + PG17** (test-profile + `compose.ci.yml` без публикации host-портов; клиент внутри api-контейнера против `http://caddy`): discovery, auth-отказы, create/chunks/HEAD, обрыв соединения и resume, неверный offset/replay чанка, terminate, deferred length, max-size, expired-cleanup, изоляция internal endpoints, чужой статус → 404 |
+| `make test-tus-load` | нагрузочные: 1 GiB с обрывом/resume, 2 GiB, 20 одновременных сессий; RSS API-процесса сэмплируется из /proc (плоский профиль), память tusd — host-side `docker stats`. Storage — disk-backed `/var/tmp/dp-tus-storage` (compose.tus.yml): на tmpfs-`/tmp` записи tusd учитываются в RAM cgroup контейнера и OOM-kill'ят его при лимите 512 MiB |
+| `make test-tus-restarts` | устойчивость к перезапускам: реальные `docker compose restart tusd/api` посреди загрузки, resume после рестарта, replay после finish. **Только локально** (host-side, опубликованные порты 80/443; на GitHub runner они заняты) |
+
+CI: job `backend` дополнительно гоняет `tests/fs` (включая 1 GiB); job `database` — `make test-db` + `make coverage-gate`; job `tus` — `make test-tus` + `make test-tus-load`; lint покрывает `tests/fs` и `tests/tus`. Restart-набор выполняется локально (в CI не запускается из-за конфликта портов runner'а — фиксируется честно в отчётах).
 
 ## 3. Unit-тесты (правила)
 

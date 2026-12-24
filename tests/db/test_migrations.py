@@ -43,16 +43,18 @@ PARTIAL_INDEXES = {
 def test_single_head() -> None:
     script = ScriptDirectory.from_config(ALEMBIC_CFG)
     heads = script.get_heads()
-    assert heads == ["0001"]
+    assert heads == ["0002"]
     revisions = list(script.walk_revisions())
-    assert len(revisions) == 1
-    assert revisions[0].down_revision is None
+    assert len(revisions) == 2  # linear history: 0001 -> 0002 (stage 4)
+    by_rev = {rev.revision: rev for rev in revisions}
+    assert by_rev["0002"].down_revision == "0001"
+    assert by_rev["0001"].down_revision is None
 
 
 def test_current_revision_in_db(migrator: psycopg.Connection) -> None:
     row = migrator.execute("SELECT version_num FROM alembic_version").fetchone()
     assert row is not None
-    assert row[0] == "0001"
+    assert row[0] == "0002"
 
 
 def test_all_tables_and_enums_created(migrator: psycopg.Connection) -> None:
@@ -150,7 +152,7 @@ def test_cyclic_and_deferrable_fks_in_db(migrator: psycopg.Connection) -> None:
 def test_repeated_upgrade_is_noop(rw: psycopg.Connection) -> None:
     command.upgrade(ALEMBIC_CFG, "head")
     row = rw.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert row is not None and row[0] == "0001"
+    assert row is not None and row[0] == "0002"
 
 
 def test_upgrade_preserves_existing_data(rw: psycopg.Connection) -> None:

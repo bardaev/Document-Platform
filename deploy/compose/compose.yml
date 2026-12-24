@@ -1,8 +1,8 @@
-# Document Platform — base compose (stage 1 infrastructure core).
+# Document Platform — base compose (stage 1 infrastructure core + stage 4 tusd).
 #
-# Stage 1 services: caddy (only public entry), api (skeleton), postgres, redis.
+# Services: caddy (only public entry), api, tusd (stage 4, D-044), postgres, redis.
 # Deferred to their stages (documented in DEPLOYMENT.md §3):
-#   tusd (stage 4), workers/scheduler (stage 6), clamav (stage 3/20),
+#   workers/scheduler (stage 6), clamav (stage 3/20),
 #   onlyoffice/otel-collector (optional profiles, stages 17/20).
 # The worker IMAGE is built at stage 1 but not run as a service yet.
 #
@@ -17,6 +17,14 @@ services:
     ports:
       - "80:80"
       - "443:443"
+    # D-044: Caddy injects X-Internal-Token into tus requests server-side.
+    # The token comes from the derived secret env-file (secrets-init writes
+    # caddy.env from internal_hook_token; same env_file mechanism as app.env).
+    # A raw secret FILE mount is unreadable here: cap_drop ALL removes
+    # DAC_OVERRIDE, so root cannot read 0600 files owned by another uid.
+    # Client-supplied token values are overwritten by header_up (routes.caddy).
+    env_file:
+      - ../secrets/caddy.env
     volumes:
       - ../Caddyfile:/etc/caddy/Caddyfile:ro
       - ../caddy/routes.caddy:/etc/caddy/routes.caddy:ro
@@ -27,6 +35,8 @@ services:
       - edge
     depends_on:
       api:
+        condition: service_healthy
+      tusd:
         condition: service_healthy
     restart: unless-stopped
     security_opt:
@@ -67,14 +77,22 @@ services:
       DP_DB_PASSWORD_FILE: /run/secrets/app_rw_password
       DP_DB_MIGRATOR_USER: app_migrator
       DP_DB_MIGRATOR_PASSWORD_FILE: /run/secrets/app_migrator_password
+      # Stage 4 (D-044): upload auth + tus hooks. Secret FILES only.
+      DP_JWT_SECRET_FILE: /run/secrets/jwt_secret
+      DP_INTERNAL_HOOK_TOKEN_FILE: /run/secrets/internal_hook_token
+      DP_UPLOAD_MAX_SIZE: ${DP_UPLOAD_MAX_SIZE:-5368709120}
     secrets:
       - app_rw_password
       - app_migrator_password
+      - jwt_secret
+      - internal_hook_token
     volumes:
-      # API access matrix (STORAGE.md §1): read-only domain dirs, writable logs.
+      # API access matrix (STORAGE.md §1, D-044): staging/uploads is rw for api
+      # (promote consumes the handoff source; cleanup removes expired files);
+      # other domain dirs read-only, logs writable.
       # work/backups are NOT mounted into api (Worker/Backup Manager only).
       - ${DP_STORAGE_ROOT:-/srv/document-platform}/logs:/srv/document-platform/logs
-      - ${DP_STORAGE_ROOT:-/srv/document-platform}/staging/uploads:/srv/document-platform/staging/uploads:ro
+      - ${DP_STORAGE_ROOT:-/srv/document-platform}/staging/uploads:/srv/document-platform/staging/uploads
       - ${DP_STORAGE_ROOT:-/srv/document-platform}/objects:/srv/document-platform/objects:ro
       - ${DP_STORAGE_ROOT:-/srv/document-platform}/quarantine:/srv/document-platform/quarantine:ro
       - ${DP_STORAGE_ROOT:-/srv/document-platform}/trash:/srv/document-platform/trash:ro
@@ -113,6 +131,59 @@ services:
       resources:
         limits:
           memory: 1G
+          cpus: "1.0"
+
+  tusd:
+    # Stage 4 (D-004/D-005/D-044): tus 1.0.0 server behind Caddy, no public
+    # port. tusd v2.5 has NO expiration extension and NO -timeout flag:
+    # session TTL (24h) is enforced server-side via upload_sessions.expires_at
+    # + cleanup; -network-timeout only reaps dead connections. The critical
+    # handoff runs in the SYNCHRONOUS pre-finish hook (post-finish is async
+    # fire-and-forget in tusd and cannot fail the client request).
+    image: tusproject/tusd:v2.5@sha256:dd944d113275f4cfff075204719e6b5950720c1ed48ff54a4945b99bc751ac44
+    command:
+      - -base-path=/files/tus/
+      - -upload-dir=/srv/document-platform/staging/uploads
+      - -hooks-http=http://api:8000/internal/tus
+      - -hooks-enabled-events=pre-create,post-receive,pre-finish,post-finish,post-terminate
+      - -hooks-http-forward-headers=Authorization,X-Internal-Token
+      - -hooks-http-retry=3
+      - -hooks-http-backoff=1s
+      - -progress-hooks-interval=${DP_TUS_PROGRESS_INTERVAL:-5s}
+      - -behind-proxy
+      - -max-size=${DP_UPLOAD_MAX_SIZE:-5368709120}
+      - -network-timeout=60s
+    # staging/uploads must be writable by this uid/gid: default 10001 matches
+    # the /srv/document-platform service owner (api image user); the test
+    # profile overrides to the invoking host user. Override via DP_TUSD_UID/
+    # DP_TUSD_GID when developing against a user-owned tmp storage root.
+    user: "${DP_TUSD_UID:-10001}:${DP_TUSD_GID:-10001}"
+    volumes:
+      - ${DP_STORAGE_ROOT:-/srv/document-platform}/staging/uploads:/srv/document-platform/staging/uploads
+    networks:
+      - edge
+      - internal
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8080/metrics || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
           cpus: "1.0"
 
   postgres:
@@ -195,3 +266,7 @@ secrets:
     file: ../secrets/app_ro_password
   backup_password:
     file: ../secrets/backup_password
+  jwt_secret:
+    file: ../secrets/jwt_secret
+  internal_hook_token:
+    file: ../secrets/internal_hook_token

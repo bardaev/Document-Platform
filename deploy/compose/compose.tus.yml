@@ -1,0 +1,19 @@
+# tus e2e/load storage override: DISK-BACKED root.
+# The host /tmp may be tmpfs (RAM): tusd "disk" writes would then be charged
+# to the container cgroup and OOM-kill tusd at its 512 MiB limit on large
+# uploads (observed on the dev host). /var/tmp is disk-backed, same approach
+# as the stage-3 1 GiB streaming test. Volume merge replaces binds by target.
+services:
+  api:
+    volumes:
+      - /var/tmp/dp-tus-storage/logs:/srv/document-platform/logs
+      - /var/tmp/dp-tus-storage/staging/uploads:/srv/document-platform/staging/uploads
+      - /var/tmp/dp-tus-storage/objects:/srv/document-platform/objects
+      - /var/tmp/dp-tus-storage/quarantine:/srv/document-platform/quarantine
+      - /var/tmp/dp-tus-storage/trash:/srv/document-platform/trash
+      - /var/tmp/dp-tus-storage/metadata:/srv/document-platform/metadata
+      - /var/tmp/dp-tus-storage/work:/srv/document-platform/work
+      - /var/tmp/dp-tus-storage/backups:/srv/document-platform/backups:ro
+  tusd:
+    volumes:
+      - /var/tmp/dp-tus-storage/staging/uploads:/srv/document-platform/staging/uploads

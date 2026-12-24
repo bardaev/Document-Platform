@@ -24,7 +24,7 @@
 - Единственная публичная точка — **Caddy :80/:443**. HTTP→HTTPS редирект.
 - PostgreSQL, Redis, tusd, API, Worker, ONLYOFFICE, ClamAV — **без публикуемых портов**, только внутренняя docker-сеть (`internal`). Прямой доступ из интернета невозможен по конфигурации compose (этап 1/22 проверяет тестом).
 - Доступ из LAN/VPN/интернета — одинаково через Caddy; VPN (WireGuard/Tailscale и т.п.) — внешний к платформе уровень, платформа работает поверх любой IP-связности.
-- Внутренние вызовы (tusd hooks → API) аутентифицируются shared-secret заголовком `X-Internal-Token` + сетевая изоляция; внутренние пути не маршрутизируются Caddy.
+- Внутренние вызовы (tusd hooks → API) аутентифицируются shared-secret заголовком `X-Internal-Token` (constant-time сравнение) + сетевая изоляция; внутренние пути не маршрутизируются Caddy. **Этап 4 (D-044):** tusd не умеет добавлять статические заголовки к hooks — токен инжектирует Caddy на маршруте `/files/tus/*` (значение доставляется через derived secret env-file `deploy/secrets/caddy.env`, генерируется secrets-init из `internal_hook_token`; механизм env_file как у app.env; клиентское значение перезаписывается); tusd форвардит его через `-hooks-http-forward-headers`. На `/api/*` клиентский `X-Internal-Token` снимается. Проверка Authorization в pre-create выполняется до приёма байтов; user_id берётся только из проверенного токена/ключа, никогда из metadata клиента.
 - `/metrics`, `/healthz`, `/readyz` — только внутренняя сеть.
 
 ## 3. TLS (Caddy)
@@ -52,7 +52,8 @@
 - Claims: `sub`, `role`, `iat`, `exp` (15 мин), `jti`, `typ=access`, `kid` (версия ключа).
 - Хранение на клиенте: **только в памяти** (не localStorage/sessionStorage) — снижение риска XSS-кражи; после перезагрузки страницы — refresh-flow.
 - Ротация секрета: два активных kid (grace 15 мин), процедура в DEPLOYMENT.md; все access истекают естественно.
-- Проверка на каждом запросе: подпись, exp, typ, активность пользователя (`is_active`), блокировка (`locked_until`).
+- Проверка на каждом запросе: подпись, exp, typ, активность пользователя (`is_active`), блокировка (`locked_until`). **D-044:** claim `role` обязателен (только `admin`/`user`) и должен совпадать с текущей ролью пользователя в БД — токен без role или с несовпадающей/устаревшей ролью отклоняется (БД — источник истины).
+- **Этап 4 (D-044, minimal auth загрузок):** реализована верификация Bearer JWT (HS256, claims выше) и ApiKey `dpk_` (SHA256-lookup, scope `files:write`/`files:read`, expires/revoked) в `app/auth/service.py`; выпуск токенов до этапа 5 — временный CLI `mint-access-token` (admin-инструмент, токен не логируется). Login/registration/refresh/rotation — этап 5, не реализованы и не имитируются. Отсутствующие секреты → fail-closed 503, анонимные загрузки невозможны.
 
 ## 6. Refresh Token Rotation
 

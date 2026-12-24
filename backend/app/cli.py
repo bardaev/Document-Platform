@@ -214,6 +214,31 @@ def cmd_storage_preview(sha: str, format_key: str, thumbnail: bool) -> int:
     return 0 if result.status in ("generated", "exists") else 1
 
 
+def cmd_mint_access_token(username: str, ttl_minutes: int) -> int:
+    """Stage-4 stopgap token issuance (D-044) until the stage-5 login flow.
+
+    The token is printed to stdout for the operator; it is never logged.
+    """
+    from sqlalchemy import select
+
+    from app.auth.models import User
+    from app.auth.service import load_jwt_secret, mint_access_token
+    from app.core.config import get_settings
+    from app.core.db import create_sync_engine_from_settings, sync_session_factory
+
+    settings = get_settings()
+    secret = load_jwt_secret(settings.jwt_secret_file)
+    engine = create_sync_engine_from_settings(settings)
+    with sync_session_factory(engine)() as session:
+        user = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
+        if user is None or not user.is_active:
+            print("ERROR: user not found or inactive", file=sys.stderr)
+            return 1
+        token = mint_access_token(user, secret, ttl_minutes=ttl_minutes)
+    print(token)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="app.cli", description="Document Platform operational CLI"
@@ -236,6 +261,11 @@ def main(argv: list[str] | None = None) -> int:
     p_preview.add_argument("--sha", required=True)
     p_preview.add_argument("--format", required=True, dest="format_key")
     p_preview.add_argument("--thumbnail", action="store_true")
+    p_mint = sub.add_parser(
+        "mint-access-token", help="issue a short-lived access JWT (stage-4 stopgap, D-044)"
+    )
+    p_mint.add_argument("--username", required=True)
+    p_mint.add_argument("--ttl-minutes", type=int, default=15)
     args = parser.parse_args(argv)
     try:
         if args.command == "migrate":
@@ -258,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_storage_cleanup()
         if args.command == "storage-preview":
             return cmd_storage_preview(args.sha, args.format_key, args.thumbnail)
+        if args.command == "mint-access-token":
+            return cmd_mint_access_token(args.username, args.ttl_minutes)
     except SecretError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

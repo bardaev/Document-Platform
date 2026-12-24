@@ -76,16 +76,24 @@ services:
     cap_drop: ["ALL"]
     networks: [edge, internal]
 
-  tusd:
-    image: tusproject/tusd:v2.5@sha256:<digest>
+  tusd:   # этап 4 реализован (D-044): фактические флаги tusd 2.5
+    image: tusproject/tusd:v2.5@sha256:dd944d113275f4cfff075204719e6b5950720c1ed48ff54a4945b99bc751ac44
     command: >
-      -base-path /files/tus/ -upload-dir /srv/document-platform/staging/uploads
-      -hooks-http http://api:8000/internal/tus -hooks-http-forward-headers Authorization,X-Internal-Token
-      -behind-proxy -max-size 5368709120 -timeout 24h
+      -base-path=/files/tus/ -upload-dir=/srv/document-platform/staging/uploads
+      -hooks-http=http://api:8000/internal/tus
+      -hooks-enabled-events=pre-create,post-receive,pre-finish,post-finish,post-terminate
+      -hooks-http-forward-headers=Authorization,X-Internal-Token
+      -hooks-http-retry=3 -hooks-http-backoff=1s -progress-hooks-interval=5s
+      -behind-proxy -max-size=5368709120 -network-timeout=60s
+    # ВАЖНО (D-044): флага -timeout у tusd нет; TTL сессии 24 ч — серверный
+    # (upload_sessions.expires_at + cleanup). -network-timeout — только мёртвые
+    # соединения. Критический handoff — синхронный pre-finish (post-finish async).
+    # X-Internal-Token инжектирует Caddy (derived secret env-file caddy.env).
+    user: "${DP_TUSD_UID:-10001}:${DP_TUSD_GID:-10001}"   # = владелец staging/uploads
     volumes:
       - /srv/document-platform/staging/uploads:/srv/document-platform/staging/uploads
     deploy: {resources: {limits: {memory: 512M}}}
-    networks: [edge, internal]
+    networks: [edge, internal]   # публичного порта нет
 
   worker-office:
     image: document-platform/worker:${VERSION}@sha256:<digest>   # включает LibreOffice + veraPDF(JRE) + restic(maintenance)
@@ -311,7 +319,9 @@ Restart policy: `unless-stopped`; healthcheck-зависимости через 
 |------|-----------|
 | `deploy/compose/compose.yml` | базовый стек: caddy/api/postgres/redis; сети edge/internal (`internal: true`); только caddy публикует 80/443; healthchecks; `depends_on: service_healthy`; restart `unless-stopped`; секреты — файлами (`secrets:`), не переменными |
 | `deploy/compose/compose.dev.yml` | dev-override: uvicorn `--reload` из bind-mount `backend/app`, DEBUG-логи |
-| `deploy/compose/compose.test.yml` | test-profile (D-037): проект `document-platform-test`, tmp-корень `/tmp/dp-test-storage`, уменьшенные лимиты, `restart: "no"`. `make test-db` поднимает из него **только postgres/redis/api** — Caddy DB-тестам не нужен, host-порты 80/443 не публикуются (на GitHub runner заняты); полный профиль с Caddy (80/443, dev/LAN-режим) проверяет локальный infra-smoke `make test-infra` |
+| `deploy/compose/compose.test.yml` | test-profile (D-037): проект `document-platform-test`, tmp-корень `/tmp/dp-test-storage`, уменьшенные лимиты, `restart: "no"`. `make test-db` поднимает из него **только postgres/redis/api** — Caddy DB-тестам не нужен, host-порты 80/443 не публикуются (на GitHub runner заняты); полный профиль с Caddy (80/443, dev/LAN-режим) проверяет локальный infra-smoke `make test-infra`; этап 4 добавляет tusd (uid = владелец tmp-storage) |
+| `deploy/compose/compose.ci.yml` | CI-override этапа 4: `ports: !reset []` у Caddy (runner занимает 80/443); tus e2e-клиент работает внутри api-контейнера против `http://caddy` |
+| `deploy/compose/compose.tus.yml` | tus e2e/load: storage-бинды на disk-backed `/var/tmp/dp-tus-storage` (host `/tmp` может быть tmpfs: записи tusd пошли бы в RAM, charged к cgroup контейнера → OOM при лимите 512 MiB; проверено на dev-хосте) |
 | `deploy/Caddyfile` | dev/LAN: HTTP :80 + HTTPS localhost/127.0.0.1 (`tls internal`, `default_sni localhost`), **без HSTS**; security headers; `/healthz`, `/readyz`, `/metrics`, `/internal/*` → 404 наружу; `/api/*` → api:8000 (префикс сохраняется); SPA fallback + immutable-кэш assets |
 | `deploy/caddy/routes.caddy` | общий сниппет маршрутов; будущий tus-маршрут зафиксирован комментарием как `handle /files/tus/*` (НЕ `handle_path`, D-004) |
 | `deploy/Caddyfile.public.example` | целевой public+ACME шаблон (этап 22): домен из env, **HSTS только здесь** |

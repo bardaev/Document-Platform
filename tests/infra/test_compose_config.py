@@ -65,7 +65,7 @@ def test_startup_order_uses_health_conditions() -> None:
 
 def test_external_images_pinned_by_digest() -> None:
     config = _config_json()
-    for name in ("caddy", "postgres", "redis"):
+    for name in ("caddy", "postgres", "redis", "tusd"):
         assert "@sha256:" in config["services"][name]["image"], f"{name} image not digest-pinned"
 
 

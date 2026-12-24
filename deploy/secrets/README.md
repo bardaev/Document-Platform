@@ -9,7 +9,17 @@
 |------|-----------|-----------|
 | `pg_password` | пароль PostgreSQL (POSTGRES_PASSWORD_FILE) | `openssl rand -base64 32` |
 | `redis_password` | пароль Redis (requirepass) | `openssl rand -base64 32` |
-| `app.env` | env-файл API (секреты будущих этапов: JWT, hook-token и т.д.) | из `app.env.example` |
+| `app.env` | env-файл API (не-secret конфигурация; секреты — отдельными файлами ниже) | из `app.env.example` |
+
+## Файлы этапов 2–4
+
+| Файл | Назначение | Генерация |
+|------|-----------|-----------|
+| `app_rw_password`, `app_migrator_password`, `app_ro_password`, `backup_password` | пароли ролей PostgreSQL (DATABASE.md §4) | `openssl rand -base64 32` |
+| `jwt_secret` | HS256-подпись access JWT (≥256 бит, D-006/D-044); `DP_JWT_SECRET_FILE` | `openssl rand -base64 48` |
+| `internal_hook_token` | shared-secret tusd hooks → API (`X-Internal-Token`, D-044); `DP_INTERNAL_HOOK_TOKEN_FILE` | `openssl rand -base64 32` |
+| `caddy.env` | derived env-file Caddy: `INTERNAL_HOOK_TOKEN=<значение internal_hook_token>` (Caddy с cap_drop ALL не читает raw 0600-файл другого uid; механизм env_file как у app.env) | генерируется secrets-init из `internal_hook_token` |
+| `bootstrap_admin_password` | пароль первого admin (CLI bootstrap-admin) | менеджер паролей / `openssl rand -base64 24` |
 
 Создание dev-секретов: `make secrets-init` (идемпотентно, не перезаписывает
 существующие файлы, chmod 600). Это **dev-секреты**, не production.

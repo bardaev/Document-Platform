@@ -20,6 +20,7 @@ from app.events import outbox
 from app.files.models import UploadSession
 from app.jobs.models import Job
 from app.storage.results import CleanupReport
+from app.storage.upload_lock import upload_lock
 from app.storage.workdir import WorkdirManager
 
 _TERMINAL = {"succeeded", "failed", "cancelled"}
@@ -27,7 +28,7 @@ _TERMINAL = {"succeeded", "failed", "cancelled"}
 
 def cleanup_staging(
     session: Session,
-    staging_root: Path,
+    storage_root: Path,
     *,
     expiration_hours: int = 24,
     now: datetime | None = None,
@@ -35,32 +36,72 @@ def cleanup_staging(
     report = CleanupReport()
     current = now or datetime.now(UTC)
     cutoff = current - timedelta(hours=expiration_hours)
-    uploads_dir = staging_root / "uploads"
+    uploads_dir = storage_root / "staging" / "uploads"
 
-    expired = (
-        session.execute(
-            select(UploadSession).where(
-                UploadSession.status == "active", UploadSession.expires_at < current
-            )
+    # Expired active sessions -> expired; stale finished/cancelled sessions ->
+    # drop their staging remnants. Per upload the SAME flock as
+    # UploadService.finish() is taken BEFORE the session row lock (global lock
+    # order: upload flock -> upload_sessions row lock); status and expires_at
+    # are re-checked under BOTH locks, never trusting the unlocked snapshot.
+    # promote's intermediate commit sets status=finished while its synchronous
+    # scan still uses the handoff file, so a finished session is cleaned only
+    # after finish (or recovery) released the flock — its staging is never
+    # deleted mid-promote. terminate()/post-receive take only the row lock and
+    # never need the flock: waiting on either cannot deadlock with them.
+    handled: set[UUID] = set()
+    while True:
+        stmt = select(UploadSession.id).where(
+            UploadSession.expires_at < current,
+            UploadSession.status.in_(("active", "finished", "cancelled")),
         )
-        .scalars()
-        .all()
-    )
-    for sess in expired:
-        target = uploads_dir / str(sess.id)
-        if target.is_file() and not target.is_symlink():
-            target.unlink()
-            report.removed += 1
-        sess.status = "expired"
-        report.details.append(f"session_expired:{sess.id}")
-    session.commit()
+        if handled:
+            stmt = stmt.where(UploadSession.id.not_in(handled))
+        candidate = session.execute(stmt.order_by(UploadSession.id).limit(1)).first()
+        if candidate is None:
+            break
+        sid = candidate[0]
+        handled.add(sid)
+        session.rollback()  # end the unlocked peek transaction
+        with upload_lock(storage_root, sid):
+            sess = session.execute(
+                select(UploadSession)
+                .where(UploadSession.id == sid)
+                .with_for_update(skip_locked=True)
+            ).scalar_one_or_none()
+            if sess is None:
+                session.rollback()  # row briefly held by terminate/post-receive
+                continue
+            # Re-check under both locks: the snapshot taken before the flock
+            # may be stale (status can have changed while we waited).
+            if sess.expires_at >= current or sess.status not in (
+                "active",
+                "finished",
+                "cancelled",
+            ):
+                session.rollback()
+                continue
+            was_active = sess.status == "active"
+            for suffix in ("", ".info", ".handoff"):
+                target = uploads_dir / f"{sess.id}{suffix}"
+                if target.is_file() and not target.is_symlink():
+                    target.unlink()
+                    report.removed += 1
+                    if not was_active:
+                        report.details.append(f"session_staging_removed:{sess.id}")
+            if was_active:
+                sess.status = "expired"
+                report.details.append(f"session_expired:{sess.id}")
+            session.commit()
 
     if uploads_dir.is_dir():
         known_ids = {str(row[0]) for row in session.execute(select(UploadSession.id)).all()}
+        known_names = (
+            known_ids | {f"{i}.info" for i in known_ids} | {f"{i}.handoff" for i in known_ids}
+        )
         for entry in sorted(uploads_dir.iterdir()):
             if not entry.is_file() or entry.is_symlink():
                 continue
-            if entry.name in known_ids:
+            if entry.name in known_names:
                 continue
             mtime = datetime.fromtimestamp(entry.stat().st_mtime, tz=UTC)
             if mtime < cutoff:

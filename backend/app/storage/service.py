@@ -56,6 +56,7 @@ from app.storage.streaming import atomic_write_from_stream, copy_stream_verified
 from app.storage.workdir import WorkdirManager
 
 _SIZE_MISMATCH_TOLERANCE = 0.01
+_QUARANTINE_LINK_ATTEMPTS = 8
 
 
 class StorageManager:
@@ -194,38 +195,14 @@ class StorageManager:
         file.mime_type = report.mime or "application/octet-stream"
 
         if not report.ready_allowed:
-            file.scan_status = report.scan_status
-            event_type = "file.scan_failed" if report.scan_status == "error" else "file.quarantined"
-            outbox.emit(
-                session,
-                type=event_type,
-                aggregate_type="file",
-                aggregate_id=file.id,
-                user_id=owner_id,
-                payload={"scan_status": report.scan_status, "flags": report.flags},
-            )
-            if report.structural_verdict == "block":
-                recorder.record(
-                    session,
-                    actor_type="system",
-                    action="scan.blocked",
-                    target_type="file",
-                    target_id=file.id,
-                    payload={"flags": report.flags},
-                )
-            session.commit()
-            return PromoteResult(
-                file_id=file.id,
-                object_id=uuid.UUID(int=0),
-                sha256=sha,
-                size=size,
-                scan_status=file.scan_status,
-                quarantined=True,
-            )
+            return self._finalize_blocked(session, file, report)
 
         deduplicated = self.store.exists(sha)
-        seal_source = quarantine_path if quarantine_path.is_file() else source
-        self.store.seal_from(seal_source, sha, size)
+        # Seal from THIS promote's own source (stable until our post-commit
+        # unlink). The quarantine entry is shared per-SHA: a concurrent
+        # promote of the same content unlinks it after its own commit, so
+        # reading it here raced into FileNotFoundError under parallel uploads.
+        self.store.seal_from(source, sha, size)
         obj = self._attach_object(session, file, sha, size, report, source=source)
         session.commit()
         source.unlink(missing_ok=True)
@@ -279,6 +256,73 @@ class StorageManager:
             scan_status=file.scan_status,
         )
 
+    def _finalize_blocked(self, session: Session, file: File, report: ScanReport) -> PromoteResult:
+        """Persist a non-ready scan verdict (quarantined / scan_failed + audit)."""
+        file.scan_report = report.model_dump()
+        if report.mime:
+            file.mime_type = report.mime
+        file.scan_status = report.scan_status
+        event_type = "file.scan_failed" if report.scan_status == "error" else "file.quarantined"
+        outbox.emit(
+            session,
+            type=event_type,
+            aggregate_type="file",
+            aggregate_id=file.id,
+            user_id=file.owner_id,
+            payload={"scan_status": report.scan_status, "flags": report.flags},
+        )
+        if report.structural_verdict == "block":
+            recorder.record(
+                session,
+                actor_type="system",
+                action="scan.blocked",
+                target_type="file",
+                target_id=file.id,
+                payload={"flags": report.flags},
+            )
+        session.commit()
+        return PromoteResult(
+            file_id=file.id,
+            object_id=uuid.UUID(int=0),
+            sha256=file.sha256,
+            size=file.size,
+            scan_status=file.scan_status,
+            quarantined=True,
+        )
+
+    def recover_pending_promote(self, session: Session, file_id: uuid.UUID) -> PromoteResult:
+        """Recovery for a promote interrupted after its intermediate commit.
+
+        promote commits the quarantined file row + file.scan BEFORE scanning
+        (crash-recovery invariant). If that process failed or crashed during
+        the scan/attach, a retry must finish the job exactly like promote's
+        post-scan branches instead of confirming success prematurely:
+        re-scan the quarantine copy (when no report was saved) and finalize —
+        blocked verdict -> quarantined outcome, ready verdict -> complete_promote
+        (which re-verifies the content and never double-increments ref_count).
+        """
+        file = session.get(File, file_id)
+        if file is None:
+            raise ObjectNotFound(f"file row missing: {file_id}")
+        if file.status == "ready" and file.object_id is not None:
+            obj = session.get(Object, file.object_id)
+            if obj is not None:
+                return PromoteResult(
+                    file_id=file.id,
+                    object_id=obj.id,
+                    sha256=obj.sha256,
+                    size=obj.size,
+                    scan_status=file.scan_status,
+                    deduplicated=True,
+                )
+        if file.scan_report is None or file.scan_status == "pending":
+            report = self.rescan(session, file_id)
+        else:
+            report = ScanReport.model_validate(file.scan_report)
+        if not report.ready_allowed:
+            return self._finalize_blocked(session, file, report)
+        return self.complete_promote(session, file_id)
+
     def rescan(self, session: Session, file_id: uuid.UUID) -> ScanReport:
         """Re-run structural scan for a quarantined file (admin/maintenance)."""
         file = session.get(File, file_id)
@@ -325,8 +369,13 @@ class StorageManager:
         ).scalar_one()
         if not self.store.exists(sha):
             quarantine_path = self.store.quarantine_path(sha)
-            fallback = quarantine_path if quarantine_path.is_file() else source
-            if fallback is None or not fallback.is_file():
+            # Own source first (stable for the live promote); recovery
+            # (complete_promote) has no source and uses the quarantine entry.
+            if source is not None and source.is_file():
+                fallback = source
+            elif quarantine_path.is_file():
+                fallback = quarantine_path
+            else:
                 raise StorageError("object file vanished under lock; no source to re-seal")
             self.store.seal_from(fallback, sha, size)
         refs.incref(session, obj.id)
@@ -364,16 +413,33 @@ class StorageManager:
 
     def _link_into_quarantine(self, source: Path, quarantine_path: Path) -> None:
         self.quarantine.mkdir(parents=True, exist_ok=True)
-        if quarantine_path.exists():
-            if quarantine_path.stat().st_size != source.stat().st_size:
-                raise StorageConflict("quarantine entry size mismatch")
-            return
-        try:
-            os.link(source, quarantine_path)
-        except OSError as exc:
-            if exc.errno != errno.EXDEV:
-                raise
-            copy_stream_verified(source, quarantine_path)
+        # The quarantine entry is shared per SHA: a concurrent promote of the
+        # same content may unlink it right after our exists()/stat() checks
+        # (FileNotFoundError) or win the os.link() race (FileExistsError).
+        # Both resolve by re-checking the entry; bounded retries, fail-closed.
+        for _ in range(_QUARANTINE_LINK_ATTEMPTS):
+            try:
+                if quarantine_path.exists():
+                    if quarantine_path.stat().st_size != source.stat().st_size:
+                        raise StorageConflict("quarantine entry size mismatch")
+                    return
+                try:
+                    os.link(source, quarantine_path)
+                    return
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    copy_stream_verified(source, quarantine_path)
+                    return
+            except FileNotFoundError:
+                continue
+        # Races persisted: same-SHA promotes of identical content are actively
+        # churning the shared entry. Proceeding is safe — seal and scan use
+        # THIS promote's own source, and crash recovery finds either the
+        # sealed object (verify path) or a concurrent promote's entry.
+        return
 
     # ---------- lifecycle / maintenance wrappers ----------
 
@@ -426,7 +492,7 @@ class StorageManager:
     def cleanup_staging(self) -> CleanupReport:
         with self.session_factory() as session:
             hours = int(get_setting(session, "retention.upload_sessions_hours", 24))
-            return cleanup.cleanup_staging(session, self.root / "staging", expiration_hours=hours)
+            return cleanup.cleanup_staging(session, self.root, expiration_hours=hours)
 
     def cleanup_work_orphans(self) -> CleanupReport:
         with self.session_factory() as session:

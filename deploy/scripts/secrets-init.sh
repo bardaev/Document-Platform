@@ -33,6 +33,23 @@ generate_file app_rw_password 32
 generate_file app_migrator_password 32
 generate_file app_ro_password 32
 generate_file backup_password 32
+# Stage 4 (D-044): JWT HS256 signing secret (>=256 bit) and tusd hook token.
+generate_file jwt_secret 48
+generate_file internal_hook_token 32
+
+# Derived Caddy env-file (stage 4, D-044): Caddy injects X-Internal-Token into
+# tus requests. Caddy runs with cap_drop ALL (no DAC_OVERRIDE), so it cannot
+# read the raw 0600 secret file owned by another uid — the token is delivered
+# via env_file, the same mechanism as app.env. Never committed (gitignored).
+caddy_env="$SECRETS_DIR/caddy.env"
+token_value="$(cat "$SECRETS_DIR/internal_hook_token")"
+if [[ ! -e "$caddy_env" ]] || [[ "$(cat "$caddy_env")" != "INTERNAL_HOOK_TOKEN=$token_value" ]]; then
+  (umask 077; printf 'INTERNAL_HOOK_TOKEN=%s\n' "$token_value" > "$caddy_env")
+  chmod 600 "$caddy_env"
+  log "created/updated: caddy.env (derived from internal_hook_token)"
+else
+  log "exists, kept: caddy.env"
+fi
 
 if [[ ! -e "$SECRETS_DIR/app.env" ]]; then
   (umask 077; cp "$SECRETS_DIR/app.env.example" "$SECRETS_DIR/app.env")

@@ -1,4 +1,4 @@
-# Document Platform — stage 1–3 commands.
+# Document Platform — stage 1–4 commands.
 # Run `make help` for the overview. All targets perform real actions.
 # Migrations are NEVER run automatically by `make up` (explicit operator step).
 
@@ -15,10 +15,15 @@ MYPY := $(VENV)/bin/mypy
 COMPOSE_BASE := docker compose --env-file .env -f deploy/compose/compose.yml
 COMPOSE_DEV := $(COMPOSE_BASE) -f deploy/compose/compose.dev.yml
 COMPOSE_TEST := docker compose --env-file .env -f deploy/compose/compose.yml -f deploy/compose/compose.test.yml
+# tus e2e: full test stack WITHOUT host port publishing (runners occupy 80/443);
+# the e2e client runs inside the api container against http://caddy.
+# compose.tus.yml: disk-backed storage (host /tmp may be tmpfs -> tusd OOM).
+COMPOSE_TUS := $(COMPOSE_TEST) -f deploy/compose/compose.ci.yml -f deploy/compose/compose.tus.yml
+COMPOSE_TUS_RESTARTS := $(COMPOSE_TEST) -f deploy/compose/compose.tus.yml
 
 GITLEAKS_IMAGE := zricethezav/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
 
-.PHONY: help install lint format-check typecheck test test-infra test-db test-fs test-storage-large coverage-gate frontend-build build build-worker \
+.PHONY: help install lint format-check typecheck test test-infra test-db test-fs test-storage-large test-tus test-tus-load test-tus-restarts coverage-gate frontend-build build build-worker \
         up down ps logs config-check secrets-init secrets-check storage-init clean \
         db-roles migrate db-current db-heads seed-settings bootstrap-admin check-storage
 
@@ -34,11 +39,11 @@ install: ## Install backend (venv + locked deps) and frontend (npm ci) dependenc
 	cd frontend && npm ci --no-audit --no-fund
 
 lint: ## Ruff (backend + migrations + root tests) + ESLint (frontend)
-	cd backend && ../$(RUFF) check app tests migrations ../tests/infra ../tests/db ../tests/fs
+	cd backend && ../$(RUFF) check app tests migrations ../tests/infra ../tests/db ../tests/fs ../tests/tus
 	cd frontend && npx eslint .
 
 format-check: ## Ruff format check (backend + migrations + root tests)
-	cd backend && ../$(RUFF) format --check app tests migrations ../tests/infra ../tests/db ../tests/fs
+	cd backend && ../$(RUFF) format --check app tests migrations ../tests/infra ../tests/db ../tests/fs ../tests/tus
 
 typecheck: ## mypy strict (backend) + tsc strict (frontend)
 	cd backend && ../$(MYPY)
@@ -99,6 +104,54 @@ test-fs: ## Filesystem integration tests (host: rename/EXDEV/modes/recovery/syml
 
 test-storage-large: ## 1 GiB streaming/RAM test (host FS layer, disk-backed /var/tmp)
 	$(PYTEST) tests/fs -q -m large
+
+define TUS_RUN
+	@test -f .env || cp .env.example .env
+	@bash deploy/scripts/secrets-init.sh
+	@bash deploy/scripts/prepare-storage.sh --root /var/tmp/dp-tus-storage --no-user --uid $$(id -u) --gid $$(id -g)
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS) up -d --build
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) bash deploy/scripts/db-roles.sh $(COMPOSE_TUS)
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS) run --rm api python -m app.cli migrate
+	@rc=0; DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS) exec -T api \
+		pytest /app/tests_tus -q -p no:cacheprovider -m "$(1)" || rc=$$?; \
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS) down -v --remove-orphans; exit $$rc
+endef
+
+test-tus: ## tus e2e: real tusd+Caddy+API+PG17 (create/pause/resume/finish/terminate/expiry)
+	$(call TUS_RUN,not load and not restart)
+
+test-tus-load: ## tus load: 1–2 GiB uploads, 20 concurrent sessions, RAM profile (real tusd)
+	@test -f .env || cp .env.example .env
+	@bash deploy/scripts/secrets-init.sh
+	@bash deploy/scripts/prepare-storage.sh --root /var/tmp/dp-tus-storage --no-user --uid $$(id -u) --gid $$(id -g)
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS) up -d --build
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) bash deploy/scripts/db-roles.sh $(COMPOSE_TUS)
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS) run --rm api python -m app.cli migrate
+	@rc=0; : > /tmp/dp-tusd-mem.log; \
+	( while true; do docker stats --no-stream --format '{{.MemUsage}}' document-platform-test-tusd-1 >> /tmp/dp-tusd-mem.log 2>/dev/null; sleep 2; done ) & sampler=$$!; \
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS) exec -T api \
+		pytest /app/tests_tus -q -p no:cacheprovider -m load || rc=$$?; \
+	kill $$sampler 2>/dev/null || true; \
+	echo "tusd memory peak sample:"; sort -h /tmp/dp-tusd-mem.log 2>/dev/null | tail -1; \
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS) down -v --remove-orphans; exit $$rc
+
+test-tus-restarts: ## tus restart resilience: real tusd/API restarts mid-upload (host-side, local only)
+	@test -f .env || cp .env.example .env
+	@bash deploy/scripts/secrets-init.sh
+	@test -s deploy/secrets/bootstrap_admin_password || (umask 077; openssl rand -base64 24 > deploy/secrets/bootstrap_admin_password)
+	@bash deploy/scripts/prepare-storage.sh --root /var/tmp/dp-tus-storage --no-user --uid $$(id -u) --gid $$(id -g)
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS_RESTARTS) up -d --build
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) bash deploy/scripts/db-roles.sh $(COMPOSE_TUS_RESTARTS)
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS_RESTARTS) run --rm api python -m app.cli migrate
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS_RESTARTS) run --rm \
+		-v $(CURDIR)/deploy/secrets/bootstrap_admin_password:/run/secrets/bootstrap_admin_password:ro \
+		api python -m app.cli bootstrap-admin --username admin --password-file /run/secrets/bootstrap_admin_password
+	@# Test/dev profile only (D-017): clamd arrives at stage 20f.
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS_RESTARTS) exec -T api env PYTHONPATH=/app python /app/tests_tus/set_clamav_off.py
+	@rc=0; token=$$(DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS_RESTARTS) exec -T api \
+		python -m app.cli mint-access-token --username admin --ttl-minutes 60); \
+	DP_TUS_E2E_TOKEN=$$token DP_TUS_E2E_BASE_URL=http://localhost $(PYTEST) tests/tus -q -m restart || rc=$$?; \
+	DP_API_UID=$$(id -u) DP_API_GID=$$(id -g) $(COMPOSE_TUS_RESTARTS) down -v --remove-orphans; exit $$rc
 
 # coverage-gate tools: project venv locally; CI installs deps with system pip
 # (no backend/.venv on the runner) — fall back to tools on PATH.

@@ -192,6 +192,15 @@ CREATE UNIQUE INDEX ux_files_ready_name ON files(owner_id, folder_id, name)
 - Жизненный цикл: staged → quarantined → ready → trashed → deleted (FILE_SECURITY.md, STORAGE.md).
 - Имя sanitизируется (запрет `/`, `\0`, управляющих символов, зарезервированных имён); уникальность готовых файлов в папке — partial unique index.
 
+### 3.6.1 Планируемые изменения Stage 5.4 (D-048, миграция 0004 — не применена)
+
+Проект (полная спецификация — `docs/architecture/STAGE_5_4_FILE_MANAGER_ARCHITECTURE.md`):
+- новая таблица `trash_batches(id uuid PK, owner_id FK users RESTRICT, root_type file|folder, root_id uuid, actor_id FK users NULL, created_at timestamptz)` + grants `app_rw` CRUD, `app_ro`/`backup` SELECT; `files.trash_batch_id`/`folders.trash_batch_id` nullable FK `ON DELETE RESTRICT`; backfill legacy — отдельный batch на каждый legacy trashed object (никакого группового cascade-backfill);
+- `folders.deleted_at timestamptz NULL` (логический tombstone), checks `deleted_at IS NULL OR trashed_at IS NOT NULL`, `trashed_at IS NULL OR trash_batch_id IS NOT NULL`; `files` checks `status <> 'trashed' OR trash_batch_id IS NOT NULL`, `trash_batch_id IS NULL OR status IN ('trashed','deleted')`;
+- замена `uq_folders_owner_parent_name` на partial unique `ux_folders_active_name (owner_id,parent_id,name) NULLS NOT DISTINCT WHERE trashed_at IS NULL AND deleted_at IS NULL`; индексы для list/trash/restore (`ix_files_owner_folder_status_created`, `ix_files_trash_batch`, `ix_folders_trash_batch`, `ix_folders_owner_trashed`, `ix_folders_owner_parent_trashed`, `ix_upload_sessions_folder_active`);
+- DB trigger `folders_no_cycle` (row-lock traversal, без advisory/recursive CTE; основной инвариант обеспечивается сервисным `pg_advisory_xact_lock` per-owner до чтения дерева);
+- purge файла: `files.object_id=NULL` (разрыв FK перед GC), `refs.decref` ровно один раз, `status=deleted`, история (`sha256/name/folder_id/...`) сохраняется; физическое удаление folder-строк не выполняется (tombstone).
+
 ### 3.7 upload_sessions
 
 ```sql

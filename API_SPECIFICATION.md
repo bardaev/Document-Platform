@@ -61,6 +61,7 @@
 | 410 | `gone` | Объект удалён retention/GC |
 | 413 | `payload_too_large` | Превышен лимит размера (загрузки/тела) |
 | 415 | `unsupported_media_type` | Неподдерживаемый тип содержимого |
+| 416 | `range_not_satisfiable` | Range неудовлетворим/множественный/некорректен (файл: details `{size}`, `Content-Range: bytes */<size>`) |
 | 422 | `unsupported_conversion` | Нет маршрута input→target/profile (см. Conversion Router) |
 | 422 | `quality_failed` | Результат не прошёл QA (вердикт fail) |
 | 429 | `rate_limited` | Превышен лимит; заголовок `Retry-After` |
@@ -125,7 +126,7 @@ Login rate limit: 5/мин на IP+username; блокировки — SECURITY.m
 | GET | `/files/{id}` | Метаданные `{id, name, size, sha256, mime_type, status, scan_status, folder_id, created_at, origin_job_id, preview_available}` |
 | GET | `/files/{id}/download` | Потоковая выдача; `Range: bytes=start-end` → 206 + `Content-Range`; ETag=sha256; `Content-Disposition: attachment` |
 | GET | `/files/{id}/preview` | Inline-превью (PDF/image/text); sanitization; CSP sandbox-заголовки |
-| GET | `/files/{id}/thumbnail` | WebP 320px из `metadata/previews` |
+| GET | `/files/{id}/thumbnail` | WebP 320px из `metadata/thumbnails/<sha>/v<gen>/` (версия генератора; см. уточнения 5.4) |
 | PATCH | `/files/{id}` | `{name?, folder_id?}` — переименование/перемещение |
 | POST | `/files/{id}/trash` | В корзину (status=trashed) |
 | POST | `/files/{id}/restore` | Из корзины |
@@ -147,6 +148,15 @@ Download: чанки 8 MiB, один Range за запрос (multipart ranges �
 | POST | `/folders/{id}/trash` | Каскадно в корзину (файлы+подпапки) |
 | POST | `/folders/{id}/restore` | Восстановление |
 | DELETE | `/folders/{id}` | purge (только пустая/trashed; явное действие) |
+
+Уточнения этапа 5.4 (D-048; полная спецификация — `docs/architecture/STAGE_5_4_FILE_MANAGER_ARCHITECTURE.md`):
+- **Права:** user — только свои файлы/папки; admin НЕ получает прав mutation чужих объектов (PATCH/trash/restore/purge/создание/перемещение чужих папок → 404); admin может читать/скачивать/preview/thumbnail любые `ready`-файлы, читать метаданные, выполнять `POST /files/{id}/rescan` (admin-only). API keys: `files:read` — read/download/preview/thumbnail; `files:write` — только свои mutations; `admin:*` — rescan. Foreign/несуществующий объект для user → 404; quarantined download/preview → 403 `scan_blocked`; deleted → 410 `gone`; trashed download/preview/patch → 409 `conflict`.
+- **Files list `GET /files`:** `folder_id` — UUID | `root`; **опущено = без фильтра по папке**; `root` = `folder_id IS NULL`; `status=ready` (default) | `trashed` | `quarantined` (admin-only); `q` — поиск по имени (1..255, escape); `mime` — exact; `sort` — `name|size|created_at|updated_at` с `-`; `cursor` opaque keyset; `limit` 1..200 (default 50); admin-only `owner_id`. Ответ `{items:[FileMetadata], next_cursor}`; `FileMetadata` — поля §4.3 (`preview_available` = capability ready+previewable).
+- **Folders:** `GET /folders` — поуровневый режим `parent_id` (`root`/UUID/опущено = root для active; для trashed опущено = все trashed), `status=active|trashed`, `q`, `sort=name|created_at|updated_at`, `cursor`, `limit` 1..200, admin `owner_id`; `tree=1` — совместимый полный активный снимок без пагинации (UI использует уровни). `GET /folders/{id}` — `counts` раздельно: `active:{files_direct,folders_direct}`, `trash:{files_direct,folders_direct}` (только direct, без recursive). `POST/PATCH` — только active и только владелец; `PATCH` запрещает self/потомка; конфликты имён → 409 `name_conflict`. `POST trash` — каскад одним `trash_batch_id`, отменяет active upload_sessions поддерева, при `staged/quarantined` файлах → 409. `POST restore` — только объекты своего batch, parent active, атомарно при конфликтах имён/объектов. `DELETE` — логический purge/tombstone (`deleted_at`), active только пустая, trashed каскадно purge trashed-файлов (ref_count-- ровно один раз, object_id=NULL, история сохраняется).
+- **Download:** только `ready` (owner/admin); `Range` один диапазон → 206/416 (`range_not_satisfiable`, `Content-Range: bytes */size`), `If-None-Match` → 304, `If-Range`, ETag=`"<sha256>"`, `Content-Disposition: attachment`, потоковые 8 MiB чанки; HEAD поддержан (headers без тела, Range игнорируется, без audit/slot); audit `file.download` синхронно на GET-стрим; лимит 4 одновременных стрима/user через Redis Lua slots (`rate_limit.download_concurrent`), fail-open при недоступности Redis (SECURITY §9).
+- **Preview/thumbnail:** lazy-генерация по запросу с версионированным кэшем (`PREVIEW_GENERATOR_VERSION`, manifest, `metadata/previews|thumbnails/<sha>/v<gen>/`), только WebP для PDF/image и `text/plain` для text; SVG/HTML/RTF → 415; CSP `sandbox`, `X-Content-Type-Options: nosniff`; та же авторизация/статусы, что download.
+- **Rescan:** `POST /files/{id}/rescan` — только `AdminPrincipal`, только `quarantined` (ready/trashed 409, deleted 410); scan вне tx под PG session advisory `scan:<file_id>`; положительный результат → ровно один attach/ref_count++; infected/suspicious/error остаются quarantined (никогда не выдаются); audit `file.rescan` + `file.scanned`.
+- **События:** публичная таксономия — §8 (обновлённый список); внутренние технические события сканирования (`file.scan`, `file.ready`, `file.quarantined`, `file.scan_failed`) сохраняются отдельно и не входят в публичную ленту (см. §8).
 
 ### 4.5 Uploads (tus)
 
@@ -343,8 +353,8 @@ data: {"id":"uuid","seq":12346,"type":"job.status_changed",...}
 | type | aggregate | payload (ключевое) | Канал |
 |------|-----------|--------------------|-------|
 | `upload.finished` | file | upload_id, sha256, size | user |
-| `file.created` / `file.quarantined` / `file.ready` / `file.scan_failed` | file | status, scan_status, reason | user |
-| `file.trashed` / `file.restored` / `file.deleted` | file | — | user |
+| `file.created` / `file.scanned` / `file.updated` / `file.moved` / `file.trashed` / `file.restored` / `file.purged` | file | status/scan_status/changed fields; см. уточнения 5.4 | user |
+| `folder.created` / `folder.updated` / `folder.moved` / `folder.trashed` / `folder.restored` / `folder.purged` | folder | name/parent/trash_batch_id/cascade контекст | user |
 | `job.created` | job | type, family, priority | user |
 | `job.status_changed` | job | from, to, stage, error? | user |
 | `job.progress` | job | progress, stage | user (throttle ≤1/с) |
@@ -354,6 +364,8 @@ data: {"id":"uuid","seq":12346,"type":"job.status_changed",...}
 | `plugin.installed` / `activated` / `disabled` / `updated` / `health_changed` | plugin | name, version, status | admin |
 | `system.resource_alert` / `system.settings_changed` / `system.maintenance` | system | metric, value, threshold / keys | admin |
 | `backup.started` / `completed` / `failed` / `verified` | backup | backup_id, kind, size, error | admin |
+
+Примечание Stage 5.4 (D-048): внутренние технические события сканирования (`file.scan` — сигнал scan pipeline; `file.ready` / `file.quarantined` / `file.scan_failed` — технические исходы scan) сохраняются для внутренней оркестрации этапов 4/6/7 и не входят в публичную ленту/таксономию выше; публичные `file.created`/`file.scanned`/`file.updated`/`file.moved` и `folder.*` эмитятся в тех же транзакциях. Публичный `file.purged` — имя purge-события (ранее упоминавшееся `file.deleted` не используется; см. архитектурную спецификацию 5.4).
 
 Auth-события (login success/fail, lockout, reuse detection) пишутся в audit_log; пользователю уходит только notification при подозрительной активности. `job.progress` троттлинг: не чаще 1/с на задачу (relay coalescing).
 

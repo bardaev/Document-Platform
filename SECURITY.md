@@ -206,3 +206,11 @@ auth.login success/fail, auth.lockout, auth.refresh_reuse, password.change, apik
 - [ ] Аудит покрывает §15; append-only права подтверждены.
 - [ ] Adaptive Resource Management (D-042): protective per-job/per-worker/platform caps не нарушены ни в одном режиме; neighbor_isolation diagnostics (гарантия защиты соседей только при OS-изоляции, мониторинг ≠ гарантия); fallback при недоступных метриках; Worker без Docker socket; ограничения сторонних сервисов не изменяются.
 - [ ] pip-audit/npm audit без критических уязвимостей.
+
+## 20. Планируемые уточнения Stage 5.4 (D-048, File Manager)
+
+- **Права:** пользователь — только свои файлы/папки; admin НЕ получает автоматически прав изменять/удалять чужие объекты (PATCH/trash/restore/purge/создание/перемещение чужих папок → 404); admin — чтение/скачивание/preview/thumbnail любых `ready`-файлов, чтение метаданных и `POST /files/{id}/rescan`; все admin-операции аудируются (`file.rescan`, `scan.blocked`). Foreign/несуществующий объект для user → 404; `quarantined` download/preview → 403 `scan_blocked`.
+- **Download:** только `ready`; Range/ETag/If-Range/304/416; Content-Disposition/MIME; потоково 8 MiB; audit `file.download` синхронно на каждый GET-стрим (батчинг не вводится — lossless); лимит 4 одновременных стрима/user через Redis Lua slots (`rate_limit.download_concurrent=4`, lease + heartbeat + release; при недоступности Redis fail-open по §9 — эфемерные лимиты сбрасываются).
+- **Preview/thumbnail:** только по запросу с кэшем версии генератора; только WebP/`text/plain`; CSP `sandbox`, `X-Content-Type-Options: nosniff`; HTML/SVG/RTF не выдаются (415); те же auth/status-проверки, что download.
+- **Rescan:** только admin; только `quarantined`; fail-closed; infected/suspicious/error не выдаются; audit `file.rescan`/`scan.blocked`, публичное событие `file.scanned`; без автоматического release.
+- **Аудит/события:** существующие Audit Log/Outbox; публичная таксономия — API_SPEC §8; внутренние технические события сканирования хранятся отдельно; подробно — `docs/architecture/STAGE_5_4_FILE_MANAGER_ARCHITECTURE.md`.

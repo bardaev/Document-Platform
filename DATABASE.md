@@ -200,6 +200,7 @@ CREATE UNIQUE INDEX ux_files_ready_name ON files(owner_id, folder_id, name)
 - замена `uq_folders_owner_parent_name` на partial unique `ux_folders_active_name (owner_id,parent_id,name) NULLS NOT DISTINCT WHERE trashed_at IS NULL AND deleted_at IS NULL`; индексы для list/trash/restore (`ix_files_owner_folder_status_created`, `ix_files_trash_batch`, `ix_folders_trash_batch`, `ix_folders_owner_trashed`, `ix_folders_owner_parent_trashed`, `ix_upload_sessions_folder_active`);
 - DB trigger `folders_no_cycle` (row-lock traversal, без advisory/recursive CTE; основной инвариант обеспечивается сервисным `pg_advisory_xact_lock` per-owner до чтения дерева);
 - purge файла: `files.object_id=NULL` (разрыв FK перед GC), `refs.decref` ровно один раз, `status=deleted`, история (`sha256/name/folder_id/...`) сохраняется; физическое удаление folder-строк не выполняется (tombstone).
+- Семантика active folder purge: наличие любых дочерних строк (включая `deleted`/tombstone) → 409 — сознательное следствие сохранения FK/истории; физическое удаление исторических записей в Stage 5.4 не выполняется (обход trash→DELETE; альтернатива — proposed/open D-049-O4).
 
 ### 3.7 upload_sessions
 

@@ -77,7 +77,7 @@ Stage 5.4 реализует REST API управления файлами и п�
 2. **Удаление/корзина:** окончательное удаление папок — логическое; исторические записи и связи сохраняются; физическая очистка — будущая задача. Группировка удаления — `trash_batch_id`; каскад папки создаёт единый batch; restore возвращает только объекты своего batch; ранее отдельно удалённые объекты не восстанавливаются.
 3. **Папки/гонки:** запрет move в себя/потомка; защита циклов учитывает конкурентные перемещения; транзакционные блокировки; DB-level защита рассматривается с учётом MVCC/доказуемости.
 4. **Загрузки:** pre-create проверяет папку; finish повторно проверяет; нельзя завершить в удалённую/недоступную папку; удаление папки блокирует новые загрузки; существующие сессии не обходят ограничения; незавершённые ресурсы очищаются по согласованной политике.
-5. **Права:** пользователь — свои файлы/папки; admin не получает автоматических прав изменять/удалять чужие данные; административный доступ к чужим объектам — отдельные полномочия; rescan — только admin с полномочием; все административные операции аудируются.
+5. **Права:** пользователь — свои файлы/папки; admin не получает автоматических прав изменять/удалять чужие данные; административный доступ к чужим объектам требует отдельных полномочий. **Роль `admin` и scope `admin:*` НЕ дают автоматического cross-owner read/download/preview/thumbnail.** Предлагаемое отдельное полномочие `files:read:any` — только предложение (open, D-049; требуется утверждение владельца); до утверждения cross-owner чтение, скачивание, preview/thumbnail и `owner_id` для чужого владельца запрещены. Сохраняется отдельная административная политика `rescan`: `AdminPrincipal`, только `quarantined` (включая infected), с аудитом. Все административные операции аудируются.
 6. **Download:** только `ready`; quarantined/blocked/небезопасные не выдаются; Range/ETag/If-Range/304/416; корректные Content-Disposition/MIME; авторизация и проверка прав на каждом запросе.
 7. **Preview:** генерация по запросу, результаты кэшируются; не обходит права/статус; HTML/SVG не выдаются как активное содержимое; CSP + `X-Content-Type-Options: nosniff`.
 8. **Rescan:** только admin; не открывает доступ автоматически; до положительного результата недоступен для download; все результаты/операции в аудите.
@@ -85,6 +85,7 @@ Stage 5.4 реализует REST API управления файлами и п�
 10. **API:** cursor pagination; поиск по имени файла и папки; сортировка по имени, размеру, дате создания и изменения; фильтры folder/status; отдельный режим корзины; явная семантика `folder_id`, включая корень; max page size; дерево папок загружается по уровням; счётчики активных объектов не смешиваются со счётчиками корзины.
 11. **Аудит/события:** используются существующие Audit Log и Outbox, без параллельной инфраструктуры. Согласованный публичный перечень событий — §16 (с отдельным описанием внутренних технических событий сканирования).
 12. **Миграции:** разрешены при технической необходимости; корректное применение, проверка данных, тесты, безопасный downgrade где возможно.
+13. **Открытые вопросы (proposed/open, D-049; не считать утверждёнными):** (O1) полномочие `files:read:any` и механизм его выдачи; до утверждения cross-owner read запрещён; (O2) безопасное удаление/отбрасывание `quarantined`/`staged` файлов (варианты discard/DELETE/admin — §22.1; блокирует часть 5.4.2/5.4.4/5.4.5); (O3) может ли явный admin rescan ранее `infected` файла с clean-результатом переводить его в `ready` (до решения — нет, остаётся `quarantined`); (O4) альтернативная семантика purge активной папки с только tombstone-потомками (текущее поведение — 409, сознательно).
 
 ---
 
@@ -154,15 +155,18 @@ CREATE INDEX ix_trash_batches_owner_created ON trash_batches(owner_id, created_a
 ### 5.1. File
 ```
 staged ──promote phase A──▶ quarantined
-quarantined ──scan clean/skipped──▶ ready
+quarantined/{pending|suspicious|error|clean*} ──scan clean/skipped──▶ ready
+quarantined/infected ──rescan clean/skipped──▶ quarantined/clean (NO attach/ref_count; release требует решения владельца D-049; download blocked)
 quarantined ──scan suspicious/infected/error──▶ quarantined (scan_status меняется)
 ready ──trash──▶ trashed
 trashed ──restore──▶ ready
 trashed ──purge──▶ deleted
 deleted: terminal (restore/patch/trash → 410)
 ```
-- `staged` — промежуточный/непубличный статус, через API не создаётся/не переводится; `quarantined` — доступны только metadata owner/admin и rescan admin; download/preview/thumbnail недоступны (403 `scan_blocked`).
-- `trashed` — metadata owner/admin доступна; download/preview/thumbnail → 409; restore/purge разрешены; `deleted` — 410 для всех операций кроме идемпотентного `DELETE` (204).
+**Disposal gap (блокирующий D-049-O2):** `staged`/`quarantined` файлы нельзя trash (только `ready`) или purge (только `trashed`); folder trash/purge блокируются при наличии `staged`/`quarantined`; infected после rescan может остаться `quarantined` и навсегда блокировать родительскую папку. Безопасные варианты discard — §22.1; до решения владельца реализация disposal в 5.4.2/5.4.4/5.4.5 заблокирована. Скачивание quarantined запрещено; перевод в `ready` ради обхода проблемы запрещён.
+- `staged` — промежуточный/непубличный статус, через API не создаётся/не переводится; `quarantined` — metadata доступна владельцу (admin — только свои без утверждённой `files:read:any`; rescan — отдельная admin-политика); download/preview/thumbnail недоступны (403 `scan_blocked`).
+- `trashed` — metadata доступна владельцу (admin — только свои, если не утверждено `files:read:any`); download/preview/thumbnail → 409; restore/purge разрешены; `deleted` — 410 для всех операций кроме идемпотентного `DELETE` (204).
+- `staged`/`quarantined` не имеют API-перехода в `trashed`/`deleted` в текущей согласованной модели; это открытый блокирующий вопрос D-049-O2 (§22.1), не решённый в пользу какого-либо варианта.
 - **Rescan (диаграмма):**
 ```
 quarantined/{pending|suspicious|infected|error|clean*} ──scan clean/skipped──▶ ready (object_id set, ref_count+1, file.scanned + internal ready)
@@ -215,7 +219,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 ### 6.3. Purge
 - **File `DELETE /files/{id}`:** только `trashed`; под `folder-tree` lock + `File FOR UPDATE`: `refs.decref` (object row lock; `ref_count` не может стать <0), `object_id=NULL`, `status='deleted'`, `deleted_at=now`, `updated_at=now`; historical fields (`name/folder_id/sha256/size/mime_type/origin_job_id/trash_batch_id`) сохраняются. Повторный — 204 idempotent без audit/event/ref_count. ready/quarantined/staged → 409.
 - **Folder `DELETE /folders/{id}`:** только логическое удаление (tombstone):
-  - active: разрешено только если нет строк `files WHERE folder_id=id` (любой status) и `folders WHERE parent_id=id` (любой status); иначе 409 `conflict` (сначала trash/purge содержимое). Создаётся batch (root folder) для tombstone, `trashed_at=now`, `deleted_at=now`, `trash_batch_id=batch`; audit `folder.purge`, event `folder.purged`; 204.
+  - active: разрешено только если нет строк `files WHERE folder_id=id` (любой status) и `folders WHERE parent_id=id` (любой status); иначе 409 `conflict` (сначала trash/purge содержимое). **Сознательное следствие сохранения FK/истории:** исторические tombstone-строки (`folders.deleted_at IS NOT NULL` или `files.status='deleted'`) тоже блокируют purge активной родительской папки; физическое удаление исторических записей в Stage 5.4 не выполняется. Безопасный обход в рамках текущей модели: сначала `POST /folders/{id}/trash` (tombstone-дети пропускаются), затем `DELETE /folders/{id}` (trashed purge помечает поддерево deleted, сохраняя историю/FK). Альтернативная семантика — только предложение (D-049-O4, §22): разрешить активный tombstone родителя при наличии только trashed/deleted потомков без удаления/изменения потомков; требует утверждения владельца. Создаётся batch (root folder) для tombstone, `trashed_at=now`, `deleted_at=now`, `trash_batch_id=batch`; audit `folder.purge`, event `folder.purged`; 204.
   - trashed: под `folder-tree` lock + row locks поддерева: active upload sessions (не должно быть) → 409; файлы `ready/quarantined/staged` → 409 (rollback); `trashed` файлы → purge (то же, что file purge: decref ровно один раз, object_id=NULL, status deleted, deleted_at now); `deleted` skip; папки поддерева с `deleted_at IS NULL` → `deleted_at=now` (trashed_at/trash_batch_id сохраняются); skip deleted; audit `folder.purge` summary, per-object outbox events; 204.
   - физическое удаление объектов выполняет только GC (`gc.py:42+`) после `ref_count=0` и grace 7 дней; purge никогда не удаляет объект, на который есть другие ссылки (другие файлы/владельцы/job links — `refs.live_reference_count`).
 - **История:** строки `files`/`folders`/`trash_batches` сохраняются; `files.object_id=NULL` обязателен для разрыва FK перед GC rows; `sha256` сохраняет identity.
@@ -275,29 +279,46 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 
 ## 10. Матрица разрешений пользователя и администратора
 
-| Endpoint | user (свои) | admin (чужие) | Policy / примечание |
-|---|---|---|---|
-| `GET /files` | да | чтение любого (admin `owner_id`) | `FilesReadPrincipal`; default scope = self |
-| `GET /files/{id}` | да (не deleted) | да (не deleted) | `FilesReadPrincipal`; foreign 404 |
-| `GET /files/{id}/download` | да (ready) | да (ready) | `FilesReadPrincipal`, `allow_admin=True`; quarantined → 403 `scan_blocked`; trashed 409; deleted 410 |
-| `GET /files/{id}/preview` | да (ready) | да (ready) | `FilesReadPrincipal`, `allow_admin=True` |
-| `GET /files/{id}/thumbnail` | да (ready) | да (ready) | `FilesReadPrincipal`, `allow_admin=True` |
-| `PATCH /files/{id}` | да (ready) | **нет** → 404 | `FilesWritePrincipal`, `allow_admin=False` |
-| `POST /files/{id}/trash` | да (ready) | **нет** → 404 | `FilesWritePrincipal`, `allow_admin=False` |
-| `POST /files/{id}/restore` | да (trashed) | **нет** → 404 | `FilesWritePrincipal`, `allow_admin=False` |
-| `DELETE /files/{id}` | да (trashed) | **нет** → 404 | `FilesWritePrincipal`, `allow_admin=False` |
-| `POST /files/{id}/rescan` | нет | да (quarantined, любой owner) | **`AdminPrincipal`**; audit обязателен |
-| `GET /folders` | свои | чтение любого (admin `owner_id`) | `FilesReadPrincipal`, `allow_admin=True` |
-| `GET /folders/{id}` | свои | любой (не deleted) | `FilesReadPrincipal`, `allow_admin=True`; foreign 404 |
-| `POST /folders` | свои active parent | **нет** → 404 | `FilesWritePrincipal`, `allow_admin=False`; создаёт только у себя |
-| `PATCH /folders/{id}` | свои active | **нет** → 404 | `FilesWritePrincipal`, `allow_admin=False` |
-| `POST /folders/{id}/trash` | свои | **нет** → 404 | `FilesWritePrincipal`, `allow_admin=False` |
-| `POST /folders/{id}/restore` | свои | **нет** → 404 | `FilesWritePrincipal`, `allow_admin=False` |
-| `DELETE /folders/{id}` | свои | **нет** → 404 | `FilesWritePrincipal`, `allow_admin=False` |
+**Базовый принцип (утверждён):** роль `admin` и scope `admin:*` **НЕ** являются автоматическим разрешением на чтение/скачивание/preview/thumbnail чужих файлов/папок. Cross-owner доступ — отдельное полномочие, которого сейчас нет; предлагаемое имя — `files:read:any` (proposed/open, D-049-O1, требует утверждения владельца). До утверждения такого полномочия:
+- admin по умолчанию работает только со своими файлами/папками;
+- `owner_id` в `GET /files`/`GET /folders`, отличный от self, → 403 `forbidden` (проверка capability до разрешения owner_id; не раскрывает существование пользователя);
+- `GET /files/{id}`, download, preview, thumbnail, `GET /folders/{id}` чужого объекта для admin → 404 `not_found` (как foreign для user);
+- role `admin` **не даёт** `files:read:any`; `admin:*` **не даёт** `files:read:any` (не является wildcard для этой capability);
+- отдельное исключение — **rescan**: `AdminPrincipal` (role admin или API key с `admin:*` и текущей ролью admin), только `quarantined`, любой owner, обязательный audit;
+- никакого cross-owner write (PATCH/trash/restore/purge/создание/перемещение чужих папок) нет и не предлагается.
 
-- Admin не получает права mutation чужих объектов автоматически; отдельного admin-override endpoint нет.
-- API keys: `files:read` — read/download/preview/thumbnail; `files:write` — owner mutations; `AdminPrincipal` (`admin:*` + текущая роль admin) — rescan; `admin:*` у admin проходит files-policies по D-046 wildcard, но owner-only ограничения остаются.
-- Ошибки порядка проверки: 401 (нет/невалидные credentials) → 403 scope/role (policy) → 404 существование/ownership → статусные 403/409/410. Foreign объект для non-admin всегда 404 (IDOR-safe); admin mutation foreign — 404. Все административные операции (`rescan`) аудируются (`file.rescan`, actor admin).
+**Предлагаемое полномочие `files:read:any` (не утверждено, вариант для решения владельца):**
+- независимая capability, не выводится из роли `admin` и не даётся scope `admin:*`;
+- для API key — явный scope `files:read:any` (предлагается разрешать только admin-role ключам; требует утверждения; в `ALLOWED_SCOPES`/policy добавить после согласования);
+- для JWT — отдельный механизм выдачи capability (additive claim/настройка; не входит в D-045; требует отдельного ADR/утверждения). До его появления JWT admin cross-owner read не имеет;
+- покрывает `owner_id`, metadata, download, preview, thumbnail чужих объектов; **не покрывает mutations**;
+- проверка при отсутствии capability: `owner_id != self` → 403; foreign id → 404.
+
+**Матрица (состояние по умолчанию до утверждения `files:read:any`):**
+
+| Endpoint | owner (user; admin — свои) | admin (чужие) default | Policy / примечание |
+|---|---|---|---|
+| `GET /files` | да | **нет**; только при утверждённом `files:read:any` | `FilesReadPrincipal`; `owner_id` требует capability; default self |
+| `GET /files/{id}` | да (не deleted) | **нет** → 404; capability proposed | `FilesReadPrincipal` |
+| `GET`/`HEAD /files/{id}/download` | да (ready) | **нет** → 404; capability proposed | `FilesReadPrincipal`; без `allow_admin=True`; quarantined owner 403 `scan_blocked`; trashed 409; deleted 410 |
+| `GET /files/{id}/preview` | да (ready) | **нет** → 404; capability proposed | `FilesReadPrincipal` |
+| `GET /files/{id}/thumbnail` | да (ready) | **нет** → 404; capability proposed | `FilesReadPrincipal` |
+| `PATCH /files/{id}` | да (ready) | **нет** → 404 | `FilesWritePrincipal`, owner-only |
+| `POST /files/{id}/trash` | да (ready) | **нет** → 404 | `FilesWritePrincipal`, owner-only |
+| `POST /files/{id}/restore` | да (trashed) | **нет** → 404 | `FilesWritePrincipal`, owner-only |
+| `DELETE /files/{id}` | да (trashed) | **нет** → 404 | `FilesWritePrincipal`, owner-only |
+| `POST /files/{id}/rescan` | нет | **да** (quarantined, любой owner) | **`AdminPrincipal`** (отдельная политика); audit обязателен; не требует `files:read:any` |
+| `GET /folders` | свои | **нет**; только при утверждённом `files:read:any` | `FilesReadPrincipal`; `owner_id` требует capability; default self |
+| `GET /folders/{id}` | свои | **нет** → 404; capability proposed | `FilesReadPrincipal` |
+| `POST /folders` | свои active parent | **нет** → 404 | `FilesWritePrincipal`, owner-only |
+| `PATCH /folders/{id}` | свои active | **нет** → 404 | `FilesWritePrincipal`, owner-only |
+| `POST /folders/{id}/trash` | свои | **нет** → 404 | `FilesWritePrincipal`, owner-only |
+| `POST /folders/{id}/restore` | свои | **нет** → 404 | `FilesWritePrincipal`, owner-only |
+| `DELETE /folders/{id}` | свои | **нет** → 404 | `FilesWritePrincipal`, owner-only |
+
+- API keys: `files:read` — owner read/download/preview/thumbnail; `files:write` — owner mutations; `admin:*` (+ role admin) — rescan (`AdminPrincipal`); `files:read:any` — предлагаемая отдельная cross-owner read capability (не выдаётся автоматически; proposed/open).
+- Ошибки порядка проверки: 401 → 403 policy/scope/capability (`owner_id != self` без capability; `status=quarantined` non-admin) → 404 существование/ownership (foreign id) → статусные 403/409/410. Admin mutation foreign — 404. Все административные операции (`rescan`) аудируются (`file.rescan`, actor admin). До утверждения `files:read:any` cross-owner read/download/preview/thumbnail/admin list other owner **не разрешены**; это не «недокументированная» возможность, а явный запрет.
+- **AccessPolicy (предложение, требует утверждения):** для files/folders read-политик `FilesReadPrincipal` сохраняет owner scope; cross-owner read реализуется отдельной capability-проверкой `files:read:any` (например, `FilesReadAnyPolicy`/`has_capability`) ДО раскрытия существования объекта; **не** через `allow_admin=True` и **не** через `admin:*`. Для API key capability = явный scope `files:read:any`; для JWT — отдельный additive механизм (TBD, не в D-045). До утверждения capability-проверка всегда false. `require_owner` для files/folders вызывается с `allow_admin=False`; rescan использует отдельный `AdminPrincipal` и ownership не проверяет. В текущем `main` `allow_admin=True` остаётся только у существующего uploads status (этап 4, legacy-исключение, вне 5.4).
 
 ---
 
@@ -322,7 +343,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 
 ### 11.2. `GET /api/v1/files`
 - **Назначение:** список файлов с фильтрами, поиском, сортировкой, cursor-пагинацией; режим корзины/карантина.
-- **Разрешения:** `FilesReadPrincipal`; scope owner=self (или admin `owner_id`).
+- **Разрешения:** `FilesReadPrincipal`; scope owner=self. `owner_id` для чужого владельца — только при утверждённой capability `files:read:any` (proposed/open, D-049-O1); до утверждения admin/любой principal с `owner_id != self` → 403 `forbidden`. `status=quarantined` — только admin в своём scope (для чужого owner — при capability).
 - **Параметры:**
   - `folder_id?`: UUID | literal `root`; **опущено = без фильтра по папке** (все файлы scope/status). `folder_id=root` = `folder_id IS NULL`; UUID = конкретная папка (для ready/quarantined — active folder scope, иначе 404; для trashed — любая не-deleted папка scope). `folder_id=null`/`""` → 400 `validation_error`.
   - `status?`: `ready` (default) | `trashed` | `quarantined` (только admin; non-admin → 403 `forbidden`); `deleted`/`staged`/иное → 400.
@@ -331,7 +352,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
   - `sort?`: `name|size|created_at|updated_at` с optional `-` (default `-created_at`); invalid → 400. Tie-breaker `id` в том же направлении.
   - `cursor?`: opaque base64url JSON `{"v":1,"sort":...,"value":...,"id":...,"scope":hash(owner,folder,status,mime,q)}`; invalid/mismatch → 400.
   - `limit?`: 1..200 default 50; invalid → 400.
-  - `owner_id?`: UUID, только admin (non-admin → 403 `forbidden`); unknown owner → 404; опущено у admin = self.
+  - `owner_id?`: UUID; требует утверждённой capability `files:read:any` (proposed/open); до утверждения `owner_id != self` → 403 `forbidden` для всех; non-admin также 403; unknown owner → 404 (после capability-проверки); опущено = self.
 - **Ответ 200:** `FileListResponse`. `deleted`/`staged` не включаются.
 - **Ошибки:** 400/401/403/404/500.
 - **Конкурентность:** read-only snapshot; без locks; keyset без OFFSET.
@@ -339,13 +360,13 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 - **Пример:** `GET /api/v1/files?folder_id=root&status=ready&q=report&sort=-updated_at&limit=50`.
 
 ### 11.3. `GET /api/v1/files/{id}`
-- **Разрешения:** `FilesReadPrincipal`; owner/admin.
-- **Ответ 200:** `FileMetadata` (включая trashed/quarantined metadata для owner/admin).
+- **Разрешения:** `FilesReadPrincipal`; owner (включая admin для своих). Admin foreign — только при утверждённой `files:read:any`; по умолчанию foreign → 404.
+- **Ответ 200:** `FileMetadata` (включая trashed/quarantined metadata владельца; admin — свои; чужие только с capability).
 - **Ошибки:** 404 unknown/foreign; 410 deleted; 401/403.
 - **Конкурентность/аудит:** read-only, без audit/events.
 
 ### 11.4. `GET`/`HEAD /api/v1/files/{id}/download`
-- **Разрешения:** `FilesReadPrincipal`, owner/admin (`allow_admin=True`). Ownership проверяется до статуса.
+- **Разрешения:** `FilesReadPrincipal`; owner (admin — только свои, если не утверждено отдельное `files:read:any`; `allow_admin=True` не используется). Ownership/foreign → 404 до проверки статуса.
 - **Статусы/ошибки:** ready → 200/206/304; foreign/unknown → 404; deleted → 410 `gone`; trashed → 409 `conflict`; staged → 409; quarantined → 403 `scan_blocked`; ready+object missing → 410 `gone`; 401/403 policy.
 - **Заголовки:** `ETag: "<sha256>"`, `Accept-Ranges: bytes`, `Content-Type: <mime_type>`, `Content-Disposition: attachment; filename="<ascii-fallback>"; filename*=UTF-8''<pct-encoded>`.
 - **Range:** один диапазон `bytes=start-end|start-|-suffix`; end clamp к `size-1`; `start>=size`/suffix=0/пустой файл Range → 416 `range_not_satisfiable` + `Content-Range: bytes */<size>`; multi-range (`a-b,c-d`) → 416; malformed/unit ≠ bytes → 416. 206: `Content-Range: bytes start-end/size`, `Content-Length: end-start+1`. Пустой файл без Range → 200 `Content-Length: 0`.
@@ -357,7 +378,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 - **Лимитер:** 4 одновременных стрима/user (SECURITY §9) — Redis Lua sorted-set semaphore (`dl:<user_id>`, member=stream_id, score=expiry; acquire atomic remove expired/count/add; lease 120s + heartbeat per chunk; release finally; key TTL; multi-worker shared; Redis error → fail-open с warning, т.к. SECURITY §9 допускает сброс эфемерных лимитов; 429 `rate_limited` + Retry-After + X-RateLimit-*). Settings: `rate_limit.download_concurrent=4`.
 
 ### 11.5. `GET /api/v1/files/{id}/preview`
-- **Разрешения:** `FilesReadPrincipal`, owner/admin; только `ready` (остальные статусы/ошибки как download: quarantined 403 `scan_blocked`, trashed 409, deleted 410, object missing 410).
+- **Разрешения:** `FilesReadPrincipal`; owner (admin — только свои без capability `files:read:any`; proposed/open); только `ready` (остальные статусы/ошибки как download: quarantined owner 403 `scan_blocked`, trashed 409, deleted 410, object missing 410; foreign → 404).
 - **Ответ 200:** PDF → `image/webp` (первый сгенерированный WebP page-0001 из `metadata/previews/<sha>/v<gen>/`); images → `image/webp` (`image.webp`); text (`format_key=='text'` / `text/*`) → `text/plain; charset=utf-8` (читаем ограниченный префикс 256 KiB, errors='replace', без HTML-интерпретации); SVG/HTML/RTF/unknown → 415 `unsupported_media_type` (raw active content запрещён).
 - **Заголовки:** `Content-Type`, `Content-Disposition: inline; filename="preview-<id>.webp"`/text, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'`, `Cache-Control: private, max-age=300`, `ETag: "preview-<sha>-p1-v<gen>"`/`"preview-<sha>-text-v<gen>"`, `If-None-Match` → 304.
 - **Ошибки:** 401/403/404/409/410/415/503 (mutool/vips unavailable/timeout → 503 `service_unavailable`; unexpected → 500 `internal`).
@@ -365,7 +386,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 - **Аудит/события:** по умолчанию нет (preview read; можно audit при первом generation? решено: audit `file.preview` не вводим, только download audit; если владелец захочет — отдельно).
 
 ### 11.6. `GET /api/v1/files/{id}/thumbnail`
-- **Разрешения/статусы:** как preview; только PDF/raster images; text/unsupported → 415.
+- **Разрешения/статусы:** как preview (owner; admin только свои без capability `files:read:any`); только PDF/raster images; text/unsupported → 415.
 - **Ответ 200:** `image/webp` 320px из `metadata/thumbnails/<sha>/v<gen>/thumb-320.webp`; заголовки inline/nosniff/CSP/Cache-Control/ETag `"thumb-320-<sha>-v<gen>"`; `If-None-Match`→304.
 - **Ошибки/конкурентность:** как preview; lazy generation под PG `preview:<sha>` lock; version cache/invalidation §14.
 - **Аудит:** нет.
@@ -401,11 +422,11 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 - **Аудит/события:** audit `file.purge`; public `file.purged` payload `{name, trash_batch_id, root_id?}`.
 
 ### 11.11. `POST /api/v1/files/{id}/rescan`
-- **Разрешения:** `AdminPrincipal`; target любой owner.
+- **Разрешения:** `AdminPrincipal`; target любой owner (отдельная административная политика, не требует `files:read:any`).
 - **Допустимые состояния:** только `quarantined`; `ready/trashed` → 409 `conflict`; `deleted` → 410 `gone`; unknown → 404; отсутствует quarantine source → 409 `conflict`; busy rescan → 409 `conflict`.
-- **Поведение:** см. §15; успешный clean/skipped → `status=ready`, `object_id` set, `ref_count` +1 ровно один раз, public `file.scanned` + `file.updated?` (см. §16); иначе остаётся `quarantined` с обновлённым `scan_status/report`; infected никогда не ready; 200 `FileMetadata` после завершения.
+- **Поведение:** см. §15; для файла, у которого **предыдущий** `scan_status != 'infected'`, clean/skipped → `status=ready`, `object_id` set, `ref_count` +1 ровно один раз; для файла с предыдущим `scan_status == 'infected'` clean/skipped **не переводит в ready**: `status` остаётся `quarantined`, обновляются `scan_status='clean'`/`scan_report`, attach/ref_count не выполняются (release требует отдельного решения владельца, D-049-O3; до решения не разрешён); иначе (suspicious/infected/error) остаётся `quarantined` с обновлённым report; 200 `FileMetadata` после завершения.
 - **Конкурентность:** `NS_SCAN` session advisory **try-lock** на dedicated conn (`pg_try_advisory_lock`; false → 409); scan вне tx; finalize tx `F xact (if folder) → R folder read/check → File FOR UPDATE → H SHA advisory → objects row → objects flock`; release scan lock finally; crash releases.
-- **Аудит/события:** audit `file.rescan` (actor admin, target, payload previous/new scan_status/status; no content); public `file.scanned` payload `{scan_status,status,source:"rescan",flags}`; при block — audit `scan.blocked`; внутренние `file.ready`/`file.quarantined`/`file.scan_failed` при необходимости (см. §16).
+- **Аудит/события:** audit `file.rescan` (actor admin, target, payload previous/new scan_status/status; no content); public `file.scanned` — ровно одно событие результата rescan (`{scan_status,status,source:"rescan",flags}`; для prior-infected+clean: `status="quarantined"`, `scan_status="clean"`); при block — audit `scan.blocked`; `file.updated` для rescan **не эмитится**; внутренние технические события (`file.ready`/`file.quarantined`/`file.scan_failed`) остаются отдельной internal-лентой (см. §16.2).
 
 ---
 
@@ -432,7 +453,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 Группы active/trash раздельны (не смешиваются). Только direct children; recursive counters не вводятся (навигация поуровневая; O(subtree) на GET не допускается). `counts` возвращаются только `GET /folders/{id}`; list/tree без counts (без N+1). Учитываются строки owner’а папки; `deleted/staged/quarantined` не входят.
 
 ### 12.2. `GET /api/v1/folders`
-- **Разрешения:** `FilesReadPrincipal`; scope owner=self / admin `owner_id?`.
+- **Разрешения:** `FilesReadPrincipal`; scope owner=self. `owner_id` для чужого владельца — только при утверждённой capability `files:read:any` (proposed/open, D-049-O1); до утверждения `owner_id != self` → 403 `forbidden` для всех.
 - **Параметры:**
   - `parent_id?`: `root` literal или UUID; **опущено = root** для `status=active`; для `status=trashed` опущено = все trashed-папки scope, `parent_id=root` = корневые trashed, UUID = trashed-дети (parent must exist & belong scope; deleted/foreign → 404). `parent_id=null`/empty literal → 400.
   - `status?`: `active` (default) | `trashed`; deleted не выдаются; invalid → 400.
@@ -440,7 +461,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
   - `sort?`: `name|created_at|updated_at` с optional `-` (default `name` asc); invalid → 400; tiebreak `id` same direction.
   - `cursor?`, `limit?` 1..200 default 50; cursor включает scope/sort/q/parent/status; invalid → 400.
   - `tree?=1`: **режим совместимости** — вложенное активное дерево scope без pagination/счётчиков; несовместим с `parent_id`, `status=trashed`, `q`, `cursor/limit` (400 при конфликте); UI/клиенты используют поуровневый режим `GET /folders?parent_id=...` (утверждённое «дерево загружается по уровням»); full-tree для больших деревьев не рекомендуется (зафиксировано в API_SPEC).
-  - `owner_id?`: admin-only UUID; non-admin → 403; unknown → 404.
+  - `owner_id?`: UUID; требует утверждённой capability `files:read:any` (proposed/open); до утверждения `owner_id != self` → 403 `forbidden` для всех (non-admin также 403); unknown → 404 после capability-проверки; опущено = self.
 - **Ответ 200:** `{"items":[FolderSummary...],"next_cursor":"...|null"}`; для `tree=1`: `{"items":[FolderTreeNode...],"next_cursor":null}`.
 - **Ошибки:** 400/401/403/404.
 - **Конкурентность/аудит:** read-only; без audit/events.
@@ -453,7 +474,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 - **Аудит/события:** audit `folder.create`; public `folder.created` payload `{owner_id,name,parent_id}`.
 
 ### 12.4. `GET /api/v1/folders/{id}`
-- **Разрешения:** `FilesReadPrincipal`; owner/admin.
+- **Разрешения:** `FilesReadPrincipal`; owner (admin — свои; чужие только при утверждённой `files:read:any`; по умолчанию foreign → 404).
 - **Ответ 200:** `FolderDetail` для active/trashed; deleted → 410 `gone`; unknown/foreign → 404.
 - **Конкурентность/аудит:** read-only; без audit/events.
 
@@ -496,7 +517,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 - **Limit:** 1..200, default 50 (files и folders); `limit>200`/`0`/non-int → 400.
 - **Sort files:** `name`, `size`, `created_at`, `updated_at`; optional `-` (DESC); default `-created_at`; tie `id` same direction. **Sort folders:** `name`, `created_at`, `updated_at`; default `name` asc. Whitelist only; unknown/`priority` → 400.
 - **Search:** `q` — case-insensitive substring по имени (files/folders), 1..255 после trim; экранировать `%`, `_`, `\` (`ESCAPE '\'`); пустой/пробельный → 400. Поиск по содержимому не выполняется.
-- **Filters:** `folder_id`/`parent_id` (root/UUID/omit semantics §11/§12), `status` (files: ready/trashed/quarantined-admin; folders: active/trashed), `mime` exact; deleted/staged не выдаются; `owner_id` admin-only.
+- **Filters:** `folder_id`/`parent_id` (root/UUID/omit semantics §11/§12), `status` (files: ready/trashed/quarantined-admin; folders: active/trashed), `mime` exact; deleted/staged не выдаются; `owner_id` — только при утверждённой capability `files:read:any` (proposed/open, D-049-O1; по умолчанию `owner_id != self` → 403).
 - **Trash mode:** `status=trashed` (files/folders) — отдельный режим; для files `folder_id` omitted = all trashed, `root`= root trashed, UUID= folder; для folders `parent_id` omitted = all trashed, `root`= root trashed; active and trash counters separate.
 - **Tree:** поуровневая загрузка `GET /folders?parent_id=...` с cursor/limit (основной режим); `tree=1` — совместимый полный активный вложенный снимок без пагинации/счётчиков (не используется UI; ограничение на большие деревья зафиксировать).
 - **Performance:** keyset indexes §4; `q`/name sort без отдельного trigram-индекса (приемлемо для personal server; при необходимости отдельная согласованная миграция); no N+1 counters.
@@ -524,7 +545,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
   - `metadata/thumbnails/<sha>/v<gen>/thumb-320.webp`;
   - манифест `manifest.json` внутри версии (`generator_version`, `source_sha256`, `created_at`, `tool_versions`);
   - cache hit только при наличии манифеста совпадающей версии и `.complete`/файла; иначе regenerate во временный каталог и атомарная публикация; старые версии удаляются best-effort после успешной публикации; `preview_available` = capability (`ready` + previewable), не зависит от кэша.
-- **Политика доступа:** та же авторизация/статус, что download (`FilesReadPrincipal` owner/admin; только ready; quarantined/trashed/deleted ошибки; object missing 410; unsupported 415; tool unavailable/timeout 503).
+- **Политика доступа:** та же авторизация/статус, что download (`FilesReadPrincipal`; owner; admin — только свои без утверждённой `files:read:any`; только ready; quarantined/trashed/deleted ошибки; foreign 404; object missing 410; unsupported 415; tool unavailable/timeout 503).
 - **Форматы и safe content:** PDF/image → WebP; text → `text/plain; charset=utf-8` (лимит 256 KiB, errors replace, без HTML); SVG/HTML/RTF/unknown → 415; raw PDF/HTML/SVG никогда не отдаются как active.
 - **Заголовки:** CSP `sandbox; default-src 'none'`, `X-Content-Type-Options: nosniff`, `Content-Disposition: inline`, `Cache-Control: private, max-age=300`, `ETag` с версией и `If-None-Match` → 304.
 - **Concurrency:** PG session advisory `preview:<sha>` на dedicated `NullPool` connection; DB locks не держатся во время `mutool`/`vips`; timeout 120с; лимиты входа 512 MiB; per-SHA lock исключает гонки публикации/удаления директорий.
@@ -534,7 +555,7 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 - **Lock/транзакции:** `NS_SCAN` session advisory try-lock (`pg_try_advisory_lock`; занят → 409); чтение file/quarantine без tx; `scan_file` вне tx (fail-closed, `structural.py:74`, `ready_allowed:70`); finalize tx: `F xact (if folder) → folder check → File FOR UPDATE → verify status still quarantined → update report/status/mime`; если ready_allowed:
   - `locking.lock_sha(session, sha)` → object lock-or-insert/FOR UPDATE → verify/seal (seal под SHA lock после рефакторинга!) → `refs.incref` **ровно один раз** (guard object_id IS NULL/status quarantined) → `file.object_id=obj.id`, `status='ready'`, scan fields → public `file.scanned`, internal `file.ready`, audit `file.rescan`; commit.
   - иначе: blocked report/status/outbox (`file.quarantined`/`file.scan_failed` internal + public `file.scanned`), audit `scan.blocked` при block, `file.rescan`; без object/ref_count; commit.
-- **Переходы/ответы:** таблица §5.1; `ready/trashed` 409; deleted 410; quarantine missing 409; infected никогда не ready; повторный rescan после ready 409; параллельный 409; clean/skipped (off dev) → ready; все результаты в audit `file.rescan` (payload previous/new scan_status/status, result; без содержимого).
+- **Переходы/ответы:** таблица §5.1; `ready/trashed` 409; deleted 410; quarantine missing 409; infected никогда не ready; повторный rescan после ready 409; параллельный 409; clean/skipped (off dev) → ready **только если предыдущий `scan_status != 'infected'`**; для ранее `infected` файла clean/skipped **не переводит в ready** (`status` остаётся `quarantined`, обновляются `scan_status/report`, attach/ref_count не выполняются; release требует отдельного решения владельца D-049-O3 и до него запрещён); все результаты в audit `file.rescan` (payload previous/new scan_status/status, result; без содержимого); `file.updated` не эмитится.
 - **Использование существующих функций:** `scan_file` — безопасно; `refs.incref/decref`, `locking.lock_sha`, `_attach_object` (с guard) — переиспользовать; `complete_promote` — добавить guard status/object_id и использовать; `rescan` (`service.py:326-339`) — переписать/заменить (не финализирует, не блокирует); `_finalize_blocked` — убрать внутренний commit или добавить флаг; `promote` — разбить на phase A (quarantine+commit), scan, phase B (folder guard+seal+attach+commit), сохранив существующий API/поведение для тестов; `seal_from` в promote/complete_promote выполнять под SHA advisory (сейчас `service.py:205` до lock в `_attach_object:356` — исправить).
 
 ---
@@ -544,13 +565,13 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 ### 16.1. Публичная таксономия (согласовано заказчиком)
 | Событие | aggregate | Когда | Payload (без содержимого/секретов) |
 |---|---|---|---|
-| `file.created` | file | promote phase A создаёт File | `{file_id, folder_id, name, status:"quarantined", size}` |
-| `file.updated` | file | PATCH rename/изменение метаданных (не move/trash/restore/purge/scan) | `{changed_fields:["name"], name}` |
+| `file.created` | file | promote phase A создаёт File; **новое публичное событие Stage 5.4, в текущем коде отсутствует** (будет добавлено при реализации) | `{file_id, folder_id, name, status:"quarantined", size}` |
+| `file.updated` | file | PATCH rename/изменение метаданных; **не эмитится при scan/rescan** | `{changed_fields:["name"], name}` |
 | `file.moved` | file | PATCH folder_id | `{folder_id}` |
 | `file.trashed` | file | file/folder cascade trash | `{name?, folder_id, trash_batch_id, cascade_root_id?}` |
 | `file.restored` | file | file/folder restore | `{folder_id, trash_batch_id, cascade_root_id?}` |
 | `file.purged` | file | file/folder purge | `{name, trash_batch_id?, cascade_root_id?}` |
-| `file.scanned` | file | завершение upload scan и rescan | `{scan_status, status, source:"upload"|"rescan", flags?}` |
+| `file.scanned` | file | публичное событие результата сканирования: завершение upload scan и rescan (ровно одно на завершённый scan); для prior-infected+clean: `status="quarantined"`, `scan_status="clean"` (не ready) | `{scan_status, status, source:"upload"|"rescan", flags?}` |
 | `folder.created` | folder | POST folder | `{owner_id, parent_id, name}` |
 | `folder.updated` | folder | PATCH rename | `{changed_fields:["name"], name}` |
 | `folder.moved` | folder | PATCH parent_id | `{parent_id}` |
@@ -559,11 +580,17 @@ deleted: terminal (restore/patch/trash/folder list → 410; DELETE idempotent 20
 | `folder.purged` | folder | folder purge/tombstone | `{trash_batch_id?, cascade_root_id?}` |
 
 ### 16.2. Внутренние технические события сканирования (отдельно от публичной ленты)
-Фактическая система этапов 3–4 уже эмитит в outbox: `file.scan` (`storage/service.py:181-188`; API §4.5 `API_SPECIFICATION.md:167`; тесты `test_uploads_hooks.py:387,912`), `file.ready` (`service.py:388`), `file.quarantined`/`file.scan_failed` (`service.py:265`); `file.purged` (`trash.py:107`; тест `test_storage_lifecycle.py:71`). Принятое согласованное решение:
-- **не переименовывать и не удалять** существующие технические события молча; они остаются **внутренними** (`internal`), используются scan/worker/relay только для внутренней оркестрации и **не входят в публичную таксономию/WS-ленту**;
-- публичные события этапа 5.4 (`file.created`, `file.scanned`, `file.updated`, `file.moved`, `folder.*`, существующие `file.trashed/restored/purged`) эмитятся дополнительно в тех же транзакциях; `file.purged` уже совпадает с публичным списком; старые `file.created`/`file.ready`/`file.quarantined`/`file.scan_failed`/`file.scan` маркируются как internal technical (документарная фиксация §20; stage 7 relay должен фильтровать internal allowlist); `file.scan` остаётся внутренним сигналом запроса scan;
-- при реализации 5.4.5/5.4.2 существующие тесты, проверяющие internal-события, сохраняются (или обновляются осознанно при согласовании); никакого дублирования публичных событий в internal не добавляется.
-- Если владелец предпочтёт полный отказ от internal-имён — потребуется отдельное решение по миграции consumers/тестов; в данном документе зафиксирован безопасный вариант без breaking change.
+**Фактическое состояние текущего кода (`main` 82155e0):** в outbox эмитятся только:
+- внутренние технические scan-события: `file.scan` (`storage/service.py:181-188`; API §4.5 `API_SPECIFICATION.md:167`; тесты `test_uploads_hooks.py:387,912`), `file.ready` (`service.py:388`), `file.quarantined`/`file.scan_failed` (`service.py:265`);
+- публичные события корзины, уже совпадающие с утверждённым публичным списком: `file.trashed`, `file.restored`, `file.purged` (`storage/trash.py:43,75,107`; тест `test_storage_lifecycle.py:71`).
+- **`file.created`, `file.updated`, `file.moved`, `file.scanned`, `folder.created/updated/moved/trashed/restored/purged` в текущем коде НЕ существуют**; это новые публичные события, которые будут добавлены при реализации Stage 5.4. `file.created` — публичное событие (не internal); не приписывать его текущему коду.
+
+**Правила разделения:**
+- Внутренние технические события (internal allowlist, вне публичной ленты): **только** `file.scan`, `file.ready`, `file.quarantined`, `file.scan_failed`. Они сохраняются без молчаливого переименования/удаления, используются scan/worker/relay для внутренней оркестрации; stage 7 relay обязан фильтровать internal allowlist из публичной ленты/WS/SSE.
+- Публичные события Stage 5.4 (`file.created`, `file.scanned`, `file.updated`, `file.moved`, `folder.*`, а также существующие `file.trashed/restored/purged`) эмитятся в тех же транзакциях, что изменения; `file.purged` — единственное публичное имя purge-события (`file.deleted` не используется).
+- `file.scanned` — публичное событие результата сканирования (upload scan и rescan), ровно одно на завершённый scan/rescan; `file.updated` для scan/rescan **не эмитится** (нет дублирования события без причины); `file.updated` — только PATCH rename/metadata.
+- Никакого дублирования публичных событий в internal; `file.created` не входит в internal.
+- Существующие тесты internal-событий сохраняются; при необходимости их изменения — только осознанно и с согласованием. Если владелец предпочтёт полный отказ от internal-имён — отдельное решение по миграции consumers/тестов.
 
 ### 16.3. Audit Log (существующий `audit/recorder.py`)
 - Действия: `file.download`, `file.rename`, `file.move`, `file.trash`, `file.restore`, `file.purge`, `file.rescan`, `scan.blocked`; `folder.create`, `folder.rename`, `folder.move`, `folder.trash`, `folder.restore`, `folder.purge`; `upload.cancelled` (reason folder_trashed).
@@ -617,7 +644,7 @@ Row locks:  S(upload_sessions) → R(folders) → X(files) → Q(quota advisory)
 |---|---|---|
 | 400 | `validation_error` | невалидные тело/параметры/cursor/limit/sort/Range? (Range 416), conflict body extra fields |
 | 401 | `unauthorized` | нет/невалидные credentials/токен/key |
-| 403 | `forbidden` | нехватка role/scope; non-admin admin-only filter/status/owner_id; admin mutation foreign? (404), non-admin mutation foreign (404); quarantined download → `scan_blocked` (403) |
+| 403 | `forbidden` | нехватка role/scope/capability (`owner_id != self` без утверждённой `files:read:any`; `status=quarantined` non-admin); quarantined download → `scan_blocked` (403); foreign by id → 404 |
 | 403 | `scan_blocked` | download/preview/thumbnail quarantined/infected/suspicious/error/pending |
 | 404 | `not_found` | unknown/foreign object (IDOR-safe); target folder unavailable/foreign/deleted/trashed for move/restore source; unknown owner_id |
 | 409 | `conflict` | invalid state transitions (trash non-ready; restore deleted parent; rescan ready/trashed/parallel; folder not empty active; folder trash pending_processing; active uploads on purge; pre-finish folder unavailable/cancelled) |
@@ -659,23 +686,23 @@ Default compose (`deploy/compose/compose.yml:108-112`) имеет API `:ro` дл
 ## 20. План подэтапов Stage 5.4
 
 ### 5.4.1 — Files read + download
-- **Scope:** `GET /files`, `GET /files/{id}`, `GET/HEAD /files/{id}/download`; filters/q/sort/cursor/limit; preview_available; Range/ETag/If-None-Match/If-Range/304/416/410; streaming; audit `file.download`; Redis download limiter (4/user Lua slots); admin owner_id; deployment docs check.
+- **Scope:** `GET /files`, `GET /files/{id}`, `GET/HEAD /files/{id}/download`; filters/q/sort/cursor/limit; preview_available; Range/ETag/If-None-Match/If-Range/304/416/410; streaming; audit `file.download`; Redis download limiter (4/user Lua slots); owner-only default (cross-owner read и `owner_id` заблокированы до утверждения proposed `files:read:any`, D-049-O1); deployment docs check.
 - **Модули:** `backend/app/files/{schemas,service,queries,router}.py` (новые), `backend/app/core/db_locks.py` (dedicated lock engine/helper), `backend/app/main.py` (router/limiter state), `backend/app/core/config.py`/`settings_defaults.py` (rate_limit.download_concurrent=4), optional `app/audit/download_limiter.py` (or app/core/rate_limit.py).
 - **Миграции:** 0004 (индексы для list; должна быть утверждена/применена в тестовом контуре; без неё функциональность возможна, но индексы обязательны).
 - **Unit:** Range/If/ETag/cursor/filter/sort/HEAD/empty; limiter Lua/lease.
-- **PG17 integration:** auth/IDOR/owner/admin/status; list/filter/sort/cursor; download 200/206/304/416/410/404; HEAD; audit; limiter multi-worker/Redis down/disconnect; large streaming memory; no secrets.
-- **Security:** foreign 404; quarantined 403; admin read vs owner-only; API key scopes; range/headers injection; audit.
+- **PG17 integration:** auth/IDOR/owner/status; **admin cross-owner read по умолчанию запрещён** (owner_id/foreign checks); list/filter/sort/cursor; download 200/206/304/416/410/404; HEAD; audit; limiter multi-worker/Redis down/disconnect; large streaming memory; no secrets.
+- **Security:** foreign 404; quarantined owner 403; **admin cross-owner read по умолчанию запрещён** (403 `owner_id != self`, 404 foreign id; capability `files:read:any` только proposed/open); API key scopes; range/headers injection; audit.
 - **Acceptance:** контракт §11/§13/§14; нет whole-file RAM; audit lossless; limiter enforced (or explicit documented deferral); CI green.
 
 ### 5.4.2 — Files mutations
-- **Scope:** `PATCH /files/{id}`, trash/restore/DELETE purge; file locks/row guard; batch provenance for individual trash; ref_count exactly once; folder checks; unique conflicts; audit `file.rename/move/trash/restore/purge`; public events `file.updated/moved/trashed/restored/purged`; internal event preservation.
+- **Scope:** `PATCH /files/{id}`, trash/restore/DELETE purge (только ready/trashed); file locks/row guard; batch provenance for individual trash; ref_count exactly once; folder checks; unique conflicts; audit `file.rename/move/trash/restore/purge`; public events `file.updated/moved/trashed/restored/purged`; internal event preservation. **D-049-O2 (quarantined/staged disposal) — блокирующий открытый вопрос:** до решения владельца не реализовывать discard/DELETE для quarantined/staged и не менять их состояния.
 - **Модули:** `app/files/service.py`, router/schemas; `app/storage/trash.py` refactor (session-neutral helpers, no hidden commit/separate session; allow request meta; row lock checks in service); `app/storage/locking.py`/new `db_locks.py`; `app/files/folders` helpers not yet.
 - **Миграции:** 0004 (trash_batch_id columns/checks/backfill).
 - **Unit:** state transitions/idempotency/conflict mapping/event payload redaction.
 - **PG17 integration:** rename/move/conflicts/IDOR; trash/restore/purge/ref_count/object_id/history; repeat; concurrent trash/restore/purge; restore parent trashed/deleted; object gone; audit rollback; legacy batch isolation.
 - **Security:** foreign 404/admin 403-404; no cross-owner move; mass assignment; audit no secrets/content.
 - **Concurrency:** deterministic locks/row waits; ref_count never negative/double decrement; rollback atomicity.
-- **Acceptance:** §5/§6/§11.7–11.10; ref_count proof; idempotency documented; CI.
+- **Acceptance:** §5/§6/§11.7–11.10; ref_count proof; idempotency documented; CI green; явно зафиксировано, что quarantined/staged disposal не реализован до решения D-049-O2 (блокирует полноту lifecycle/5.4.4).
 
 ### 5.4.3 — Folders CRUD + tree + cycle prevention
 - **Scope:** `GET /folders` (level mode + trash mode + legacy tree=1), `POST /folders`, `GET /folders/{id}` + active/trash counters, `PATCH /folders/{id}` rename/move; cycle protection (`F` xact advisory first + recursive CTE + trigger defense); partial unique; audit/public folder events.
@@ -687,20 +714,20 @@ Default compose (`deploy/compose/compose.yml:108-112`) имеет API `:ro` дл
 - **Acceptance:** §8/§12; counters separate; tree levels; migration upgrade/downgrade.
 
 ### 5.4.4 — Folder cascade trash/restore/purge + upload consistency
-- **Scope:** `POST /folders/{id}/trash`, `/restore`, `DELETE /folders/{id}`; batch cascade; active upload cancellation; staging cleanup policy; upload pre-create/finish phase A/B folder rechecks; upload lock migration to PG session advisory (`U`); cleanup uses `U`; fold purge tombstone; ref_count purge; events/audit; no active upload bypass.
+- **Scope:** `POST /folders/{id}/trash`, `/restore`, `DELETE /folders/{id}`; batch cascade; active upload cancellation; staging cleanup policy; upload pre-create/finish phase A/B folder rechecks; upload lock migration to PG session advisory (`U`); cleanup uses `U`; fold purge tombstone; ref_count purge; events/audit; no active upload bypass. **D-049-O2 блокирует полноту folder trash/purge:** при наличии `staged/quarantined` файлов операции возвращают 409; окончательная политика их удаления/разблокировки папок требует решения владельца. D-049-O4 (active tombstone purge с tombstone-потомками) — отдельное proposed/open решение.
 - **Модули:** `app/files/folders_service.py`; `app/uploads/{service,router}.py`; `app/storage/service.py` (split promote phase A/scan/finalize + guards; seal under SHA); `app/storage/upload_lock.py` → PG session advisory (or new `db_locks.py`, preserve test semantics); `app/storage/cleanup.py` (U lock); `app/storage/trash.py` batch/purge helpers; migration 0004.
 - **Миграции:** 0004 (deleted_at/trash_batch_id/backfill/checks).
 - **Unit/Integration:** cascade trash/restore/purge, nested batches, manual/legacy non-revival, parent checks, name conflicts atomic, active upload cancellation/cleanup, finish in trashed/deleted/cancelled folder 409, pre-create blocked, ref_count/history/FK; concurrent folder trash vs finish/pre-create/move, trash/restore/purge, cleanup waits, deadlock/lock graph proof; audit/outbox.
 - **Security:** owner-only; no cross-owner; admin no mutations; no data resurrection/deletion beyond policy.
-- **Acceptance:** §8/§9/§17; no ready file in trashed/deleted folder; upload pipeline tests/tus e2e regression green; deployment mount prerequisite flagged.
+- **Acceptance:** §8/§9/§17; no ready file in trashed/deleted folder; upload pipeline tests/tus e2e regression green; deployment mount prerequisite flagged; D-049-O2/O4 статусы явно зафиксированы (quarantined/staged остаются 409, active tombstone purge — 409 по умолчанию).
 
 ### 5.4.5 — Preview/thumbnail + admin rescan
-- **Scope:** `GET preview`, `GET thumbnail`; lazy versioned cache/manifest; PG `P` lock; text/WebP/CSP/nosniff/ETag/304; rescan `AdminPrincipal` only quarantined; PG `V` try-lock; finalize tx with `F/X/H/O`; `complete_promote`/`_attach_object` guards; public `file.scanned`/internal scan events; audit `file.rescan`/`scan.blocked`; tool errors fail-closed.
+- **Scope:** `GET preview`, `GET thumbnail`; lazy versioned cache/manifest; PG `P` lock; text/WebP/CSP/nosniff/ETag/304; rescan `AdminPrincipal` only quarantined; PG `V` try-lock; finalize tx with `F/X/H/O`; `complete_promote`/`_attach_object` guards; public `file.scanned` (без `file.updated`)/internal scan events; audit `file.rescan`/`scan.blocked`; tool errors fail-closed. **D-049-O3:** prior-infected rescan clean остаётся `quarantined` (без attach/ready) до отдельного решения владельца; D-049-O2 блокирует безопасную утилизацию остающихся quarantined файлов.
 - **Модули:** `app/files/service.py`/router/schemas; `app/storage/preview.py` (generator version manifest/versioned paths/text helper); `app/storage/service.py` (rescan/finalize/complete_promote/promote refactor); `app/core/db_locks.py`; migration none (preview caches on FS; no DB schema); API_SPEC doc update.
 - **Unit:** preview format/headers/version invalidation/text cap; rescan state matrix/guards/refcount; Redis? no.
 - **PG17+FS:** preview PDF/image/text/unsupported/415/headers/304/concurrent `P` lock/cache hit/version bump regeneration; rescan states (quarantined clean/suspicious/infected/error, ready/trashed/deleted, missing quarantine, busy, concurrent, ClamAV required/off failure), double ref_count, purge/GC race, audit/events; real mutool/vips availability checks.
 - **Security:** no active HTML/SVG; auth/status; admin-only rescan; infected not released automatically; audit.
-- **Acceptance:** §15; preview cache version policy; fail-closed rescan; regression promote/upload/storage tests green; deployment rw metadata/quarantine/objects resolved or explicitly blocked.
+- **Acceptance:** §15; preview cache version policy; fail-closed rescan; **prior-infected+clean не переводит в ready** (остаётся quarantined); regression promote/upload/storage tests green; deployment rw metadata/quarantine/objects resolved or explicitly blocked; D-049-O2/O3 статус зафиксирован.
 
 ### 5.4.6 — Regression, documentation, CI, PR
 - **Scope:** sync API_SPEC/DATABASE/STORAGE/SECURITY/TESTING/IMPLEMENTATION_PLAN/CHANGELOG/FRONTEND notes; migration 0004 verification; full local regression (unit, PG17 integration, ruff/format/mypy strict, coverage gates, fs/large, tus e2e/load/restarts, infra incl. gitleaks, frontend checks untouched, config-check); update CI; PR without merge; final report.
@@ -711,11 +738,11 @@ Default compose (`deploy/compose/compose.yml:108-112`) имеет API `:ro` дл
 
 ## 21. Критерии приёмки каждого подэтапа
 
-- **5.4.1:** все read/download endpoint’ы соответствуют §11/§13/§14; IDOR/authz/status tests; Range/ETag/If-*/416/304/206/410; streaming memory bound; audit `file.download`; Redis limiter behavior (multi-worker, Redis down) or explicitly approved deferral; OpenAPI/contract tests; CI green.
-- **5.4.2:** file mutations atomic under locks; trash/restore/purge/ref_count/idempotency/conflicts/audit/outbox; no foreign mutation; rollback on failures; existing storage/upload tests green.
+- **5.4.1:** все read/download endpoint’ы соответствуют §11/§13/§14; IDOR/authz/status tests; **admin cross-owner read по умолчанию запрещён** (`owner_id != self` → 403; foreign id → 404); capability `files:read:any` не считается утверждённым; Range/ETag/If-*/416/304/206/410; streaming memory bound; audit `file.download`; Redis limiter behavior (multi-worker, Redis down) or explicitly approved deferral; OpenAPI/contract tests; CI green.
+- **5.4.2:** file mutations atomic under locks; trash/restore/purge/ref_count/idempotency/conflicts/audit/outbox; no foreign mutation; rollback on failures; existing storage/upload tests green; quarantined/staged disposal **не реализован** до решения D-049-O2 (явный блокер полноты lifecycle/5.4.4).
 - **5.4.3:** folder CRUD/tree/levels/search/sort/cursor/counters; cycle prevention verified under concurrent/API + direct SQL; unique/partial index; migration tests; no cycles; IDOR.
-- **5.4.4:** cascade batch semantics (no manual/legacy resurrection); uploads cancelled/blocked in trashed/deleted; finish/pre-create rechecks; cleanup policy; purge preserves FK/history/ref_count; deterministic concurrency tests; lock graph proof; no deadlocks; audit/outbox.
-- **5.4.5:** safe preview/thumbnail cache versioning; no raw active content; headers; rescan admin-only/quarantined/refcount/single attach/fail-closed; audit/events; tool timeout error mapping; deployment prerequisites documented.
+- **5.4.4:** cascade batch semantics (no manual/legacy resurrection); uploads cancelled/blocked in trashed/deleted; finish/pre-create rechecks; cleanup policy; purge preserves FK/history/ref_count; deterministic concurrency tests; lock graph proof; no deadlocks; audit/outbox; **D-049-O2 blocker:** folder trash/purge с quarantined/staged возвращают 409; окончательная разблокировка/утилизация требует решения владельца; active tombstone purge semantics (D-049-O4) зафиксирована как текущее 409 + предложение.
+- **5.4.5:** safe preview/thumbnail cache versioning; no raw active content; headers; rescan admin-only/quarantined/refcount/single attach/fail-closed; **prior-infected+clean остаётся quarantined (не ready)** до решения D-049-O3; audit/events (`file.scanned`, без `file.updated`); tool timeout error mapping; deployment prerequisites documented.
 - **5.4.6:** full local + CI regression; coverage thresholds not lowered; gitleaks clean; docs updated; PR not merged.
 
 ---
@@ -727,14 +754,31 @@ Default compose (`deploy/compose/compose.yml:108-112`) имеет API `:ro` дл
 3. **Trigger/MVCC:** DB trigger не является единственной гарантией циклов; API гарантирует `F` advisory lock до чтения дерева; прямые SQL-мутации могут получать deadlock/abort; при необходимости DB-wide протокол для внешних writers — документировать/хранимые процедуры.
 4. **Legacy backfill (B):** восстанавливаемые legacy объекты по одному (папка не тянет потомков); UX-изменение для старых корзин; подтвердить.
 5. **Промоут/сканирование refactor:** phase A/B split + guard + SHA lock before seal затрагивает stage 4 upload pipeline; высокий риск регрессии, нужен полный регресс uploads/tus/storage; `complete_promote`/`_finalize_blocked` меняют commit-семантику.
-6. **Rescan infected→clean:** explicit admin rescan может перевести ранее infected файл в ready при clean-вердикте; автоматического release нет; подтвердить политику (если запрещено — special-case 409 для infected до отдельного release endpoint).
+6. **Rescan infected→clean (D-049-O3, proposed/open):** автоматический release отсутствует; до решения владельца явный admin rescan ранее `infected` файла с clean-результатом **не переводит** в ready (остаётся `quarantined`, обновляются report/scan_status; attach/ref_count не выполняются). Вопрос: разрешить ли в будущем explicit admin rescan+clean освобождать ранее infected файл — требует отдельного решения/ADR; до него переход запрещён.
 7. **Preview tools/DoS:** synchronous mutool/vips до 120с в API threadpool может исчерпать потоки при всплеске; metadata rw mount нужен; blocking preview lock может ждать; большие входы ограничены 512 MiB; будущая фоновая генерация Worker этапа 6+ желательна.
 8. **Redis limiter:** fail-open при недоступности Redis (по SECURITY §9 эфемерные лимиты сбрасываются) — риск превышения 4 стримов при аварии Redis; если владелец требует fail-closed/отложить — отдельное решение. Настройка `rate_limit.download_concurrent` новая.
 9. **Tree=1 vs уровни:** API_SPEC §4.4 содержит `tree=1`, утверждено «дерево загружается по уровням»; в спецификации `tree=1` оставлен как совместимый полный снимок, основной режим — `parent_id` уровни; если требуется полностью убрать `tree=1`, это изменение контракта требует отдельного согласования.
-10. **События:** approved public список отличается от фактических stage 3/4 событий (`file.scan`, `file.ready`, `file.quarantined`, `file.scan_failed`, `file.created`/`file.deleted` vs `file.purged`); принят план: public = approved list, существующие = internal технические, не переименовывать молча; необходима согласованная документарная фиксация и фильтрация relay этапа 7. Открытый вопрос: нужно ли публичное событие `file.deleted` как alias `file.purged` — по согласованному списку используется `file.purged`.
+10. **События:** фактически в коде есть внутренние технические `file.scan`, `file.ready`, `file.quarantined`, `file.scan_failed` и публичные `file.trashed/restored/purged`; `file.created/updated/moved/scanned` и `folder.*` в текущем коде отсутствуют и будут добавлены в 5.4. Публичная таксономия = утверждённый список; `file.purged` — имя purge-события (`file.deleted` не используется); `file.created` — public (не internal); `file.updated` не эмитится для scan/rescan; internal события не переименовываются молча и фильтруются relay этапа 7.
 11. **Counters:** recursive counters не вводятся (по требованию не делать O(subtree)); если UI этапа 18 понадобятся итоги — отдельное решение/материализация.
 12. **Folder tombstone retention:** физическая очистка отложена; tombstones/files deleted/FK history могут накапливаться; будущая retention/backup задача.
 13. **Temporary `qwen-code-export-*.md`:** в рабочем каталоге был замечен untracked файл экспорта Qwen Code; не относится к проекту и не должен попадать в коммит (в текущем PR не включать).
+
+### 22.1. Открытые вопросы D-049 (proposed/open; НЕ утверждены владельцем)
+
+**D-049-O1 — cross-owner read capability `files:read:any` (предложение).** До утверждения: admin не читает/скачивает/preview/thumbnail чужие файлы и не использует `owner_id != self`; role admin и `admin:*` не дают capability. Варианты выдачи: API key explicit scope `files:read:any` (не выводится из `admin:*`, предлагается только admin-role ключам) + для JWT отдельный capability-механизм (additive claim/настройка, не в D-045) — требует отдельного ADR/утверждения. Покрывает только read/download/preview/thumbnail/list owner_id; mutations не покрывает. Блокирует включение cross-owner чтения (не блокирует owner-only 5.4.1).
+
+**D-049-O2 — безопасное удаление/отбрасывание `quarantined`/`staged` файлов (proposed/open, БЛОКИРУЕТ часть 5.4.2/5.4.4/5.4.5).** Проблема: trash разрешён только `ready`, purge только `trashed`, folder trash/purge блокируются при `staged/quarantined`, infected после rescan остаётся `quarantined`; владелец не может безопасно убрать такой файл, и он навсегда блокирует папку. Варианты (окончательный выбор — только после подтверждения владельца; скачивание quarantined и перевод в ready для обхода запрещены):
+
+| Вариант | Права | HTTP | Состояние File после | object_id/ref_count | quarantine/staging cleanup | Audit/Outbox | Конкурентность |
+|---|---|---|---|---|---|---|---|
+| **A. Owner-only `POST /files/{id}/discard`** (новый endpoint, требует расширения API_SPEC) | `FilesWritePrincipal`, owner-only; admin foreign → 404 | 204 (idempotent для уже deleted; 404 foreign); quarantined/staged → discard; ready/trashed → 409 `conflict`; deleted → 204 | `status='deleted'`, `deleted_at=now`, `trashed_at` не меняется (NULL), `trash_batch_id` NULL; история (name/folder_id/sha256/size/mime_type/origin_job_id) сохраняется | `object_id` уже NULL у quarantined/staged; `ref_count` не меняется (0); декремент не требуется | под `F`/`File FOR UPDATE` + SHA advisory (если quarantined source): удалить `quarantine/<sha>` только если нет других `files` с тем же sha в `quarantined` и нет активного handoff/promote/rescan; иначе оставить shared quarantine до последнего ref; staging-остатки — существующий cleanup/terminate (не удалять файлы tusd напрямую) | audit `file.discard` (новое действие) с reason `quarantined/staged`; публичное событие `file.purged` (payload `{reason:"discarded",...}`; `file.deleted` не вводится) — выбор события требует утверждения; без содержимого | `F xact → File FOR UPDATE → SHA advisory (quarantine unlink)`; rescan сериализуется через `NS_SCAN` (try-lock busy → 409/wait) и File row; upload finish/active session: проверить связанную `upload_session`/U lock, не отбрасывать во время активного promote; cleanup не трогает row под lock |
+| **B. Расширить `DELETE /files/{id}`** на `quarantined/staged` (без нового endpoint) | `FilesWritePrincipal`, owner-only; admin foreign 404 | 204; `trashed` — текущий purge; `quarantined/staged` — логический discard по тем же правилам; `ready` → 409 `conflict`; deleted → 204 idempotent; unknown/foreign → 404 | как A: `status='deleted'`, `deleted_at=now`, history preserved | как A | как A | audit `file.purge` (payload `{reason:"quarantine_discard"}`) / public `file.purged`; без нового audit action/события | как A; меняет семантику существующего DELETE (требует правки API_SPEC/тестов) |
+| **C. Отдельная административная операция** (например, `POST /files/{id}/discard` админом или admin purge) | `AdminPrincipal` (отдельная административная политика; не `files:read:any`); владелец сам не может удалить quarantine-файл | 204; 404/409/410 аналогично; требует решения по scope/аудиту | как A | как A | как A | audit `file.discard` (actor admin), событие `file.purged`; все admin-действия аудируются | как A + admin-проверка; проблема UX/приватности: пользователь зависит от администратора для очистки своего quarantined файла |
+
+**D-049-O3 — infected rescan clean release:** до решения владельца запрещено; см. §15.2/§22.6. Вариант «разрешить explicit admin rescan+clean→ready» требует отдельного ADR/аудита/уведомлений; по умолчанию `status` остаётся `quarantined` (`scan_status='clean'` в report), download blocked.
+
+**D-049-O4 — purge активной папки с tombstone-потомками:** текущее поведение (409 при любых дочерних строках, включая deleted/tombstone) — сознательное следствие сохранения FK/истории; безопасный обход — trash→DELETE. Альтернативное предложение: разрешить tombstone родителя при только trashed/deleted потомках без их изменения/удаления; требует решения владельца (не менять принцип сохранения истории).
+
 
 ---
 
@@ -745,8 +789,11 @@ Default compose (`deploy/compose/compose.yml:108-112`) имеет API `:ro` дл
 - конкурентные перемещения: сервисный `F` xact advisory + recursive check + row-lock trigger defense; MVCC-ограничение trigger зафиксировано.
 - upload finish не публикует ready-файл в trashed/deleted папку; pre-create/finish проверяют folder; active sessions отменяются при trash; block staging cleanup сохраняется.
 - lock graph ацикличен; U→F→S/R/X→Q→H→O→G; finish не держит S при ожидании F; GC совместим.
-- admin permissions: mutation чужих запрещены; read/download/preview/thumbnail/rescan разрешены; все admin-действия аудируются.
+- admin permissions: mutation чужих запрещены; cross-owner read/download/preview/thumbnail/owner_id **не разрешены** до утверждения proposed `files:read:any` (D-049-O1); rescan — AdminPrincipal только quarantined, аудируется; все admin-действия аудируются.
 - события: public approved list + отдельные internal scan; аудит существующий, без секретов/содержимого.
 - preview не отдаёт active HTML/SVG/PDF; CSP/nosniff; версия генератора/инвалидация manifest.
-- rescan не выпускает infected; ref_count ровно один раз; concurrency lock.
+- rescan не выпускает infected; prior-infected+clean остаётся quarantined (D-049-O3); ref_count ровно один раз; concurrency lock.
+- quarantined/staged disposal — открытый блокирующий вопрос D-049-O2 (§22.1), не выдан за утверждённое решение.
+- active folder purge с tombstone-потомками — 409 (сознательно); альтернатива D-049-O4 — только предложение.
+- события: `file.created/updated/moved/scanned` и `folder.*` в текущем коде отсутствуют; internal только `file.scan/ready/quarantined/scan_failed`; `file.updated` не эмитится для scan/rescan.
 - миграция 0004 безопасна, обратима с precheck/backup; frontend не входит в 5.4.

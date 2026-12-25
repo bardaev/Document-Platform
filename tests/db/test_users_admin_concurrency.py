@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 
@@ -115,6 +116,28 @@ def _install_lock_gate(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event
     return entered, release
 
 
+def _wait_for_advisory_waiter(rw: psycopg.Connection, *, timeout: float = 10.0) -> None:
+    """Prove in PostgreSQL catalogs that another backend is blocked on our lock.
+
+    Polls pg_locks (locktype='advisory', NOT granted) joined with
+    pg_stat_activity (query contains pg_advisory_xact_lock); the poll loop
+    only waits for the observable wait state, not as a substitute for it.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found = rw.execute(
+            "SELECT count(*) FROM pg_locks l "
+            "JOIN pg_stat_activity a ON a.pid = l.pid "
+            "WHERE l.locktype = 'advisory' AND NOT l.granted "
+            "AND a.datname = current_database() "
+            "AND a.query ILIKE '%pg_advisory_xact_lock%'"
+        ).fetchone()[0]
+        if found:
+            return
+        time.sleep(0.02)
+    raise AssertionError("second transaction did not block on PostgreSQL advisory lock")
+
+
 def test_concurrent_deactivation_two_last_admins_keeps_one(
     users_app: object, rw: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -125,28 +148,6 @@ def test_concurrent_deactivation_two_last_admins_keeps_one(
     token_b = _token_sync(users_app, admin_b)
 
     entered, release = _install_lock_gate(monkeypatch)
-    b_in_service = threading.Event()
-    real_deactivate = service.deactivate_user
-
-    def gated_deactivate(
-        session: object,
-        *,
-        admin: object,
-        user_id: uuid.UUID,
-        meta: object,
-        now: object = None,
-    ) -> None:
-        if str(user_id) == id_b:
-            b_in_service.set()
-        real_deactivate(
-            session,  # type: ignore[arg-type]
-            admin=admin,  # type: ignore[arg-type]
-            user_id=user_id,
-            meta=meta,  # type: ignore[arg-type]
-            now=now,  # type: ignore[arg-type]
-        )
-
-    monkeypatch.setattr(service, "deactivate_user", gated_deactivate)
     results: dict[str, object] = {}
     errors: list[Exception] = []
 
@@ -165,9 +166,9 @@ def test_concurrent_deactivation_two_last_admins_keeps_one(
         return asyncio.run(call())
 
     thread_a = _threaded(results, errors, "a", deactivate_a)
-    assert entered.wait(timeout=30)
+    assert entered.wait(timeout=30)  # transaction A holds the advisory lock
     thread_b = _threaded(results, errors, "b", deactivate_b)
-    assert b_in_service.wait(timeout=30)
+    _wait_for_advisory_waiter(rw)  # transaction B is blocked in PostgreSQL
     release.set()
     thread_a.join(timeout=30)
     thread_b.join(timeout=30)
@@ -198,30 +199,6 @@ def test_concurrent_role_demotion_two_last_admins_keeps_one(
     token_b = _token_sync(users_app, admin_b)
 
     entered, release = _install_lock_gate(monkeypatch)
-    b_in_service = threading.Event()
-    real_update = service.update_user
-
-    def gated_update(
-        session: object,
-        *,
-        admin: object,
-        user_id: uuid.UUID,
-        changes: object,
-        meta: object,
-        now: object = None,
-    ) -> object:
-        if str(user_id) == id_b:
-            b_in_service.set()
-        return real_update(
-            session,  # type: ignore[arg-type]
-            admin=admin,  # type: ignore[arg-type]
-            user_id=user_id,
-            changes=changes,  # type: ignore[arg-type]
-            meta=meta,  # type: ignore[arg-type]
-            now=now,  # type: ignore[arg-type]
-        )
-
-    monkeypatch.setattr(service, "update_user", gated_update)
     results: dict[str, object] = {}
     errors: list[Exception] = []
 
@@ -248,9 +225,9 @@ def test_concurrent_role_demotion_two_last_admins_keeps_one(
         return asyncio.run(call())
 
     thread_a = _threaded(results, errors, "a", demote_a)
-    assert entered.wait(timeout=30)
+    assert entered.wait(timeout=30)  # transaction A holds the advisory lock
     thread_b = _threaded(results, errors, "b", demote_b)
-    assert b_in_service.wait(timeout=30)
+    _wait_for_advisory_waiter(rw)  # transaction B is blocked in PostgreSQL
     release.set()
     thread_a.join(timeout=30)
     thread_b.join(timeout=30)

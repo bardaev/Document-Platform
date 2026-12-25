@@ -348,6 +348,50 @@ def test_create_user_roles_duplicates_validation_and_audit(
     assert _token_sync(users_app, new_admin)
 
 
+def test_create_username_strict_fullmatch_and_lengths_api(
+    users_app: object, rw: psycopg.Connection
+) -> None:
+    admin = _user(rw, role="admin")
+    token = _token_sync(users_app, admin)
+
+    async def create(username: str) -> httpx.Response:
+        async with _client(users_app) as client:
+            return await client.post(
+                "/api/v1/users",
+                headers=_bearer(token),
+                json={"username": username, "role": "user", "password": PASSWORD},
+            )
+
+    async def flow() -> tuple[list[httpx.Response], list[httpx.Response]]:
+        valid = [
+            await create("abc"),  # boundary min 3
+            await create("x" * 64),  # boundary max 64
+            await create("a.b-c_1"),
+        ]
+        invalid_names = [
+            "ab",
+            "y" * 65,
+            "abc\n",  # trailing newline must be rejected (fullmatch)
+            "abc\r",
+            "ab\nc",
+            "ab\rc",
+            "ab c",
+            "ab\tc",
+            "ab/c",
+        ]
+        return valid, [await create(name) for name in invalid_names]
+
+    valid, invalid = asyncio.run(flow())
+    assert [r.status_code for r in valid] == [201, 201, 201]
+    assert [r.json()["username"] for r in valid] == ["abc", "x" * 64, "a.b-c_1"]
+    for resp in invalid:
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error"]["code"] == "validation_error"
+        assert resp.json()["error"].get("details") == {"field": "username"}
+    usernames = {row[0] for row in rw.execute("SELECT username FROM users").fetchall()}
+    assert usernames == {str(admin["username"]), "abc", "x" * 64, "a.b-c_1"}
+
+
 def test_list_users_keyset_pagination(users_app: object, rw: psycopg.Connection) -> None:
     admin = _user(rw, role="admin")
     token = _token_sync(users_app, admin)

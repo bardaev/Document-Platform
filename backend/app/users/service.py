@@ -56,7 +56,7 @@ def _constraint_name(exc: IntegrityError) -> str | None:
 
 
 def _validate_username(username: str) -> str:
-    if not isinstance(username, str) or not USERNAME_RE.match(username):
+    if not isinstance(username, str) or USERNAME_RE.fullmatch(username) is None:
         raise AuthFlowError(
             400,
             "validation_error",

@@ -140,13 +140,14 @@ class UploadService:
                 "Upload exceeds the maximum allowed size",
                 {"max_size_bytes": self.max_size},
             )
+        # Always take the per-user quota advisory lock BEFORE reading the
+        # effective quota. Admin quota changes take the same lock, so an
+        # initially unlimited user cannot pass the check on a stale None
+        # snapshot while an override is being installed concurrently. The
+        # lock also serializes concurrent pre-create(s) until this transaction
+        # commits the session row (no two admissions against one snapshot).
+        lock_user_quota(session, principal.user_id)
         quota = effective_user_bytes(session, principal.user_id)
-        if quota is not None:
-            # Atomic admission: the per-user advisory lock serializes concurrent
-            # pre-create(s) until this transaction commits the session row, so
-            # two requests can never both admit against the same snapshot.
-            lock_user_quota(session, principal.user_id)
-            quota = effective_user_bytes(session, principal.user_id)
         if quota is not None and declared is not None:
             used = quota_used_bytes(session, principal.user_id)
             if used + declared > quota:
@@ -293,10 +294,11 @@ class UploadService:
         # covers deferred-length uploads (no reservation at pre-create) and
         # concurrent finishes of the same user. This session's own reservation
         # is excluded — it is being converted into the file being admitted.
+        # Unconditional per-user quota lock (same lock as admin quota
+        # changes): re-read the effective quota after acquiring it so a
+        # concurrently installed override cannot be missed on a stale None.
+        lock_user_quota(session, us.user_id)
         quota = effective_user_bytes(session, us.user_id)
-        if quota is not None:
-            lock_user_quota(session, us.user_id)
-            quota = effective_user_bytes(session, us.user_id)
         if quota is not None:
             used = quota_used_bytes(session, us.user_id, exclude_upload_id=us.id)
             if used + actual_size > quota:

@@ -13,6 +13,7 @@ import json
 import os
 import secrets
 import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1459,3 +1460,234 @@ def test_user_quota_override_used_by_pre_create_and_finish(
     assert finished.status_code == 200
     assert finished.json().get("HTTPResponse") is None
     assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 1
+
+
+def _wait_for_advisory_waiter(rw: psycopg.Connection, *, timeout: float = 10.0) -> None:
+    """Prove in PostgreSQL catalogs that another backend is blocked on our lock."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found = rw.execute(
+            "SELECT count(*) FROM pg_locks l "
+            "JOIN pg_stat_activity a ON a.pid = l.pid "
+            "WHERE l.locktype = 'advisory' AND NOT l.granted "
+            "AND a.datname = current_database() "
+            "AND a.query ILIKE '%pg_advisory_xact_lock%'"
+        ).fetchone()[0]
+        if found:
+            return
+        time.sleep(0.02)
+    raise AssertionError("upload transaction did not block on PostgreSQL advisory lock")
+
+
+def _run_threaded(
+    results: dict[str, object], errors: list[Exception], key: str, fn: object
+) -> threading.Thread:
+    def worker() -> None:
+        try:
+            results[key] = fn()  # type: ignore[operator]
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    return thread
+
+
+def _install_admin_quota_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[threading.Event, threading.Event]:
+    from app.users import service as users_service
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_lock = users_service.lock_user_quota
+
+    def gated_lock(session: object, user_id: uuid.UUID) -> None:
+        real_lock(session, user_id)  # type: ignore[arg-type]
+        entered.set()
+        assert release.wait(timeout=30)
+
+    monkeypatch.setattr(users_service, "lock_user_quota", gated_lock)
+    return entered, release
+
+
+def test_concurrent_pre_create_and_admin_quota_override(
+    app: object,
+    rw: psycopg.Connection,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No quota initially; admin installs a finite override while pre-create runs.
+
+    The admin transaction holds the per-user quota advisory lock before the
+    override is committed; pre-create must block on that lock, then re-read the
+    committed effective quota and reject the 150-byte upload (limit 100).
+    """
+    admin_id = rw.execute(
+        "INSERT INTO users (username, password_hash, role, password_changed_at) "
+        "VALUES ('quota-admin', 'x', 'admin', now() - interval '1 hour') RETURNING id"
+    ).fetchone()[0]
+    target_id = rw.execute(
+        "INSERT INTO users (username, password_hash, role, password_changed_at) "
+        "VALUES ('quota-target', 'x', 'user', now() - interval '1 hour') RETURNING id"
+    ).fetchone()[0]
+    admin_token = _mint(jwt_secret, str(admin_id), "admin")
+    user_token = _mint(jwt_secret, str(target_id), "user")
+    entered, release = _install_admin_quota_gate(monkeypatch)
+    results: dict[str, object] = {}
+    errors: list[Exception] = []
+
+    def patch_quota() -> httpx.Response:
+        async def call() -> httpx.Response:
+            async with _client(app) as client:
+                return await client.patch(
+                    f"/api/v1/users/{target_id}",
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                    json={"quota": 100},
+                )
+
+        return asyncio.run(call())
+
+    def pre_create() -> httpx.Response:
+        async def call() -> httpx.Response:
+            async with _client(app) as client:
+                return await _call(
+                    client,
+                    _hook("pre-create", size=150, auth=f"Bearer {user_token}"),
+                    token,
+                )
+
+        return asyncio.run(call())
+
+    thread_admin = _run_threaded(results, errors, "admin", patch_quota)
+    assert entered.wait(timeout=30)  # admin holds quota advisory, override not committed
+    thread_upload = _run_threaded(results, errors, "upload", pre_create)
+    _wait_for_advisory_waiter(rw)  # upload is blocked in PostgreSQL on that lock
+    release.set()
+    thread_admin.join(timeout=30)
+    thread_upload.join(timeout=30)
+    assert not thread_admin.is_alive() and not thread_upload.is_alive(), "deadlock"
+    assert not errors, errors
+    assert results["admin"].status_code == 200  # type: ignore[attr-defined]
+    assert results["admin"].json()["quota"] == 100  # type: ignore[attr-defined]
+    rejected = results["upload"].json()  # type: ignore[attr-defined]
+    assert rejected["RejectUpload"] is True
+    assert rejected["HTTPResponse"]["StatusCode"] == 429
+    error = json.loads(rejected["HTTPResponse"]["Body"])["error"]
+    assert error["code"] == "quota_exceeded"
+    assert error["details"]["quota_bytes"] == 100
+    assert error["details"]["used_bytes"] == 0
+    assert (
+        rw.execute(
+            "SELECT user_bytes FROM user_quotas WHERE user_id = %s", (target_id,)
+        ).fetchone()[0]
+        == 100
+    )
+    assert rw.execute("SELECT count(*) FROM upload_sessions").fetchone()[0] == 0
+
+
+def test_concurrent_finish_and_admin_quota_override(
+    app: object,
+    rw: psycopg.Connection,
+    clamav_mode: object,
+    token: str,
+    jwt_secret: str,
+    storage_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred-length upload exists while unlimited; admin installs quota 100.
+
+    pre-finish must block on the quota advisory lock, then re-read the
+    committed effective quota and reject the actual 150-byte payload; rollback
+    leaves declared_size NULL (used bytes 0 <= quota), no file published.
+    """
+    admin_id = rw.execute(
+        "INSERT INTO users (username, password_hash, role, password_changed_at) "
+        "VALUES ('finish-admin', 'x', 'admin', now() - interval '1 hour') RETURNING id"
+    ).fetchone()[0]
+    target_id = rw.execute(
+        "INSERT INTO users (username, password_hash, role, password_changed_at) "
+        "VALUES ('finish-target', 'x', 'user', now() - interval '1 hour') RETURNING id"
+    ).fetchone()[0]
+    admin_token = _mint(jwt_secret, str(admin_id), "admin")
+    user_token = _mint(jwt_secret, str(target_id), "user")
+    auth = f"Bearer {user_token}"
+
+    async def deferred_pre_create() -> httpx.Response:
+        async with _client(app) as client:
+            return await _call(client, _hook("pre-create", size=0, auth=auth, deferred=True), token)
+
+    created = asyncio.run(deferred_pre_create())
+    assert created.json().get("RejectUpload", False) is False
+    deferred_id = str(created.json()["ChangeFileInfo"]["ID"])
+    assert rw.execute("SELECT declared_size FROM upload_sessions").fetchone()[0] is None
+    payload = _png_bytes(150, 500)
+    assert len(payload) > 100
+    (storage_root / "staging" / "uploads" / deferred_id).write_bytes(payload)
+
+    entered, release = _install_admin_quota_gate(monkeypatch)
+    results: dict[str, object] = {}
+    errors: list[Exception] = []
+
+    def patch_quota() -> httpx.Response:
+        async def call() -> httpx.Response:
+            async with _client(app) as client:
+                return await client.patch(
+                    f"/api/v1/users/{target_id}",
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                    json={"quota": 100},
+                )
+
+        return asyncio.run(call())
+
+    def pre_finish() -> httpx.Response:
+        async def call() -> httpx.Response:
+            async with _client(app) as client:
+                return await _call(
+                    client,
+                    _hook("pre-finish", deferred_id, size=len(payload), auth=auth),
+                    token,
+                )
+
+        return asyncio.run(call())
+
+    thread_admin = _run_threaded(results, errors, "admin", patch_quota)
+    assert entered.wait(timeout=30)  # admin holds quota advisory, override not committed
+    thread_finish = _run_threaded(results, errors, "finish", pre_finish)
+    _wait_for_advisory_waiter(rw)  # pre-finish is blocked in PostgreSQL on that lock
+    release.set()
+    thread_admin.join(timeout=30)
+    thread_finish.join(timeout=30)
+    assert not thread_admin.is_alive() and not thread_finish.is_alive(), "deadlock"
+    assert not errors, errors
+    assert results["admin"].status_code == 200  # type: ignore[attr-defined]
+    assert results["admin"].json()["quota"] == 100  # type: ignore[attr-defined]
+    denied = results["finish"].json()  # type: ignore[attr-defined]
+    assert denied["HTTPResponse"]["StatusCode"] == 429
+    assert "quota_exceeded" in denied["HTTPResponse"]["Body"]
+    session_row = rw.execute(
+        "SELECT status, declared_size FROM upload_sessions WHERE id = %s", (deferred_id,)
+    ).fetchone()
+    assert session_row is not None and session_row[0] == "active" and session_row[1] is None
+    assert rw.execute("SELECT count(*) FROM files").fetchone()[0] == 0
+    assert (
+        rw.execute(
+            "SELECT user_bytes FROM user_quotas WHERE user_id = %s", (target_id,)
+        ).fetchone()[0]
+        == 100
+    )
+    # Actual quota usage after both transactions: 0 (no published file, no reservation).
+    used = (
+        rw.execute(
+            "SELECT coalesce(sum(size), 0) FROM files WHERE owner_id = %s AND status != 'deleted'",
+            (target_id,),
+        ).fetchone()[0]
+        + rw.execute(
+            "SELECT coalesce(sum(declared_size), 0) FROM upload_sessions "
+            "WHERE user_id = %s AND status = 'active'",
+            (target_id,),
+        ).fetchone()[0]
+    )
+    assert used <= 100

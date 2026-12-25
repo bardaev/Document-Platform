@@ -10,6 +10,7 @@ EXPECTED_TABLES = {
     "users",
     "refresh_tokens",
     "api_keys",
+    "user_quotas",
     "folders",
     "objects",
     "files",

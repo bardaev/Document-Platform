@@ -165,12 +165,20 @@ def _revoke_family(session: Session, family_id: uuid.UUID, *, reason: str, now: 
     return len(revoked_ids)
 
 
-def _revoke_user_families(session: Session, user_id: uuid.UUID, *, reason: str) -> None:
+def revoke_user_sessions(
+    session: Session, user_id: uuid.UUID, *, reason: str, now: datetime | None = None
+) -> None:
+    """Revoke every active refresh family of a user (D-045 lock order)."""
+    current = now or datetime.now(UTC)
     session.execute(
         update(RefreshToken)
         .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
-        .values(revoked_at=datetime.now(UTC), revoke_reason=reason)
+        .values(revoked_at=current, revoke_reason=reason)
     )
+
+
+def _revoke_user_families(session: Session, user_id: uuid.UUID, *, reason: str) -> None:
+    revoke_user_sessions(session, user_id, reason=reason)
 
 
 def _lock_user(session: Session, user_id: uuid.UUID) -> User | None:

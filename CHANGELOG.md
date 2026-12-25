@@ -12,6 +12,29 @@
 ### Planned
 - Этапы 5–22: см. IMPLEMENTATION_PLAN.md.
 
+## [0.5.3] - 2026-12-24
+
+### Added — ЭТАП 5.3: Users Admin (ветка `stage/5.3-users-admin`, D-047)
+- **Миграция 0003 `user_quotas` (expand-only, обратимый downgrade):** таблица 1:1 с `users` — `user_id uuid PK REFERENCES users(id) ON DELETE CASCADE`, `user_bytes bigint NULL CHECK (user_bytes >= 0)`, `updated_at timestamptz NOT NULL DEFAULT now()`; без JSONB; backfill не выполняется (отсутствие строки/`NULL` = наследование системной `settings["quota.user_bytes"]`, существующие пользователи сохраняют системное значение). Grants: `app_rw` SELECT/INSERT/UPDATE/DELETE, `app_ro`/`backup` SELECT.
+- **Единая эффективная квота (`app/users/quota.py`):** `user_quotas.user_bytes` (если не NULL), иначе `quota.user_bytes`; используется в uploads pre-create и pre-finish (под тем же per-user advisory-lock `upload-quota:<user_id>`), в `GET /auth/me` (`quota`) и в `GET /users/{id}` (`quota` + `quota_used_bytes` = файлы status != deleted + зарезервированный `declared_size` активных upload-сессий). Изменение квоты администратором берёт тот же advisory-lock и аудит в одной транзакции; `quota: null` в PATCH удаляет override-строку и возвращает системное значение.
+- **Users Admin API (`app/users/` — `models.py`, `schemas.py`, `service.py`, `router.py`) по API_SPEC §4.2, только `AdminPrincipal` (JWT admin или API key с `admin:*` и текущей ролью admin):**
+  - `GET /api/v1/users` — keyset-пагинация `limit` 1..200 (default 50) + непрозрачный `cursor`, сортировка `created_at DESC, id DESC`, ответ `{items, next_cursor}`; невалидные limit/cursor → 400 `validation_error`.
+  - `POST /api/v1/users` — 201 карточка; `username` 3..64 `[A-Za-z0-9._-]`, `role` admin|user, пароль по политике SECURITY §4 и Argon2id; дубликат username → 409 `name_conflict`; невалидное тело/лишние поля → 400 `validation_error`; пароли/хеши не возвращаются и не аудируются.
+  - `GET /api/v1/users/{id}` — карточка + квоты (`id, username, role, is_active, failed_attempts, locked_until, last_login_at, created_at, updated_at, quota, quota_used_bytes`), неизвестный → 404 `not_found`.
+  - `PATCH /api/v1/users/{id}` — только `is_active`, `role`, `quota` (`extra="forbid"`, mass assignment → 400, без изменений); `null` для role/is_active → 400; пустое тело → 400; успех → 200 карточка; смена роли немедленно действует на JWT (role claim != БД → 401) и API keys (текущая роль из БД, устаревший `admin:*` → 403).
+  - `POST /api/v1/users/{id}/unlock` — 204 идемпотентно: атомарно `failed_attempts=0`, `locked_until=NULL` без смены пароля/`is_active`; no-op без повторного аудита.
+  - `DELETE /api/v1/users/{id}` — 204 идемпотентно: деактивация без физического удаления; отзыв всех активных refresh-семейств (`account_disabled`) в той же транзакции; access JWT перестаёт проходить проверку активности, API keys деактивированного пользователя → generic 401; файлы/папки/задания/история сохраняются; повторная деактивация не создаёт повторный аудит.
+- **Защита последнего активного администратора:** операции, меняющие `role`/`is_active`, сериализуются `pg_advisory_xact_lock(hashtext('users-admin-invariant'))`, затем целевая строка `users` блокируется `FOR UPDATE` и инвариант (≥1 активный admin) перепроверяется внутри транзакции; деактивация/понишение последнего активного admin → 409 `conflict` + rollback; неактивные admin не учитываются.
+- **Аудит:** `user.create`, `user.update`, `user.unlock`, `user.deactivate` через существующий `audit.recorder` в одной транзакции с изменением; actor — admin, target — id пользователя, payload — только безопасные `changed_fields`/новые значения (role/is_active/quota/username), без паролей/хешей/токенов; повторная деактивация/unlock-no-op событий не создают.
+- **Тесты:** DB PG17 +16 (`tests/db/test_users_admin.py`, `test_users_admin_concurrency.py`, дополнение `test_uploads_hooks.py`): RBAC/IDOR-матрица, CRUD/валидация/Argon2id, keyset-пагинация, карточка+квоты, mass assignment, quota inheritance/override/reset/границы + uploads pre-create/pre-finish, немедленное действие роли, деактивация/refresh/JWT/API key/сохранность данных, unlock, последний admin, детерминированные конкурентные деактивация и понижение двух последних admin (advisory-lock + recheck), конкурентные quota-обновления, rollback при сбое аудита; тесты миграций/метаданных обновлены (head 0003, `user_quotas`). Итого DB 176; unit 208 (без изменений); coverage backend 91% (users 92–100%).
+- **Документация:** DECISIONS D-047 (+ журнал, 47 ADR), API_SPEC §4.2 уточнения и §4.1 (`/auth/me` effective quota), DATABASE §3.3.1 `user_quotas`, SECURITY §7.1/§15, STORAGE §8, IMPLEMENTATION_PLAN (5.3; 5.2 принят PR #6), TESTING §2.3/§7, CHANGELOG; версия 0.5.3.
+- **Границы:** D-043/D-044/D-045/D-046 не изменялись; подэтапы 5.4+ не затронуты.
+
+### Verified (фактически выполнено локально 2026-12-24)
+- backend unit **208/208** ✓; ruff ✓; format ✓; mypy strict (84 файла) ✓.
+- DB+Redis (реальные PG17): `make test-db` **176/176** ✓ (+16 Users Admin).
+- coverage: backend **91%** (≥80), users 92–100% ✓.
+
 ## [0.5.2] - 2026-12-24
 
 ### Added — ЭТАП 5.2: Authorization и API Keys (ветка `stage/5.2-authorization-api-keys`, D-046)

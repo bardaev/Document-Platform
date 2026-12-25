@@ -22,7 +22,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -43,6 +43,7 @@ from app.uploads.schemas import (
     TusHTTPResponse,
     UploadStatusResponse,
 )
+from app.users.quota import effective_user_bytes, lock_user_quota, quota_used_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -90,44 +91,12 @@ def _session_id(raw: str) -> uuid.UUID | None:
         return None
 
 
-def _lock_user_quota(session: Session, user_id: uuid.UUID) -> None:
-    """Serialize quota accounting per user across transactions.
-
-    Transaction-scoped advisory lock (released on commit/rollback/disconnect):
-    concurrent pre-create calls for the same user cannot both observe the same
-    used-bytes snapshot and over-admit; concurrent finishes of the same user
-    cannot both pass the final quota check. Distinct users stay parallel.
-    Lock order: upload flock -> session row -> quota advisory -> storage SHA
-    advisory (promote) -> object row -> objects flock.
-    """
-    session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-        {"key": f"upload-quota:{user_id}"},
-    )
-
-
 class UploadService:
     def __init__(self, storage: StorageManager, *, max_size: int) -> None:
         self.storage = storage
         self.max_size = max_size
 
     # ---------- admission ----------
-
-    def _quota_used_bytes(
-        self, session: Session, user_id: uuid.UUID, *, exclude_upload_id: uuid.UUID | None = None
-    ) -> int:
-        files = session.execute(
-            select(func.coalesce(func.sum(File.size), 0)).where(
-                File.owner_id == user_id, File.status != "deleted"
-            )
-        ).scalar_one()
-        active_stmt = select(func.coalesce(func.sum(UploadSession.declared_size), 0)).where(
-            UploadSession.user_id == user_id, UploadSession.status == "active"
-        )
-        if exclude_upload_id is not None:
-            active_stmt = active_stmt.where(UploadSession.id != exclude_upload_id)
-        active = session.execute(active_stmt).scalar_one()
-        return int(files) + int(active)
 
     def _clamav_available(self, session: Session) -> bool:
         mode = str(get_setting(session, "security.clamav.mode", "required"))
@@ -171,25 +140,27 @@ class UploadService:
                 "Upload exceeds the maximum allowed size",
                 {"max_size_bytes": self.max_size},
             )
-        quota = get_setting(session, "quota.user_bytes", None)
-        if quota is not None:
-            # Atomic admission: the per-user advisory lock serializes concurrent
-            # pre-create(s) until this transaction commits the session row, so
-            # two requests can never both admit against the same snapshot.
-            _lock_user_quota(session, principal.user_id)
-            if declared is not None:
-                used = self._quota_used_bytes(session, principal.user_id)
-                if used + declared > int(quota):
-                    session.rollback()
-                    return _reject(
-                        429,
-                        "quota_exceeded",
-                        "User storage quota exceeded",
-                        {"quota_bytes": int(quota), "used_bytes": used},
-                    )
-            # creation-defer-length: no reservation is possible yet; the
-            # finish hook enforces the quota on the actual size under the same
-            # per-user lock (fail-closed, the session never publishes over quota).
+        # Always take the per-user quota advisory lock BEFORE reading the
+        # effective quota. Admin quota changes take the same lock, so an
+        # initially unlimited user cannot pass the check on a stale None
+        # snapshot while an override is being installed concurrently. The
+        # lock also serializes concurrent pre-create(s) until this transaction
+        # commits the session row (no two admissions against one snapshot).
+        lock_user_quota(session, principal.user_id)
+        quota = effective_user_bytes(session, principal.user_id)
+        if quota is not None and declared is not None:
+            used = quota_used_bytes(session, principal.user_id)
+            if used + declared > quota:
+                session.rollback()
+                return _reject(
+                    429,
+                    "quota_exceeded",
+                    "User storage quota exceeded",
+                    {"quota_bytes": quota, "used_bytes": used},
+                )
+        # creation-defer-length: no reservation is possible yet; the finish
+        # hook enforces the quota on the actual size under the same per-user
+        # lock (fail-closed, the session never publishes over quota).
         disk_ok, free, required = self.storage.disk_admission()
         if not disk_ok:
             return _reject(
@@ -323,11 +294,14 @@ class UploadService:
         # covers deferred-length uploads (no reservation at pre-create) and
         # concurrent finishes of the same user. This session's own reservation
         # is excluded — it is being converted into the file being admitted.
-        quota = get_setting(session, "quota.user_bytes", None)
+        # Unconditional per-user quota lock (same lock as admin quota
+        # changes): re-read the effective quota after acquiring it so a
+        # concurrently installed override cannot be missed on a stale None.
+        lock_user_quota(session, us.user_id)
+        quota = effective_user_bytes(session, us.user_id)
         if quota is not None:
-            _lock_user_quota(session, us.user_id)
-            used = self._quota_used_bytes(session, us.user_id, exclude_upload_id=us.id)
-            if used + actual_size > int(quota):
+            used = quota_used_bytes(session, us.user_id, exclude_upload_id=us.id)
+            if used + actual_size > quota:
                 session.rollback()
                 return _fail(429, "quota_exceeded", "User storage quota exceeded")
         # post-receive is throttled (progress-hooks-interval): fast uploads may

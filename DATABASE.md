@@ -102,6 +102,20 @@ CREATE TABLE api_keys (
 
 Полный ключ показывается один раз при создании. Scope `admin:*` разрешён только пользователям с ролью admin.
 
+### 3.3.1 user_quotas (этап 5.3, миграция 0003, D-047)
+
+```sql
+CREATE TABLE user_quotas (
+    user_id    uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    user_bytes bigint CHECK (user_bytes IS NULL OR user_bytes >= 0),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+- 1:1 с `users`; отсутствие строки или `user_bytes IS NULL` означает наследование системной настройки `settings["quota.user_bytes"]` (байты, `null` = безлимит); строка с непустым `user_bytes` — индивидуальное переопределение.
+- Единственный вид квоты — существующий `user_bytes` (хранение); без JSONB. Backfill не выполняется: все существующие пользователи наследуют системное значение.
+- Эффективная квота = `user_quotas.user_bytes` (если не NULL), иначе `quota.user_bytes`; используется в `uploads` pre-create/pre-finish (под advisory-lock `upload-quota:<user_id>`), `GET /auth/me` и `GET /users/{id}`. Сброс (`PATCH quota: null`) удаляет строку. `app_rw`: SELECT/INSERT/UPDATE/DELETE; `app_ro`/`backup`: SELECT.
+
 ### 3.4 folders
 
 ```sql

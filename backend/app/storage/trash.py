@@ -341,18 +341,22 @@ def purge_file(
 def purge_expired_trash(
     session: Session, *, retention_days: int = 30, now: datetime | None = None
 ) -> list[uuid.UUID]:
-    """Retention purge (agreed policy basis): trashed older than retention_days."""
+    """Retention purge (agreed policy basis): trashed older than retention_days.
+
+    Re-check the current status under the same locks used by explicit purge so
+    a concurrent restore/purge is skipped; ref_count invariants are never
+    swallowed.
+    """
     cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
-    expired = (
-        session.execute(select(File.id).where(File.status == "trashed", File.trashed_at < cutoff))
-        .scalars()
-        .all()
-    )
+    expired = session.execute(
+        select(File.id, File.owner_id).where(File.status == "trashed", File.trashed_at < cutoff)
+    ).all()
     purged: list[uuid.UUID] = []
-    for file_id in expired:
-        try:
-            purge_file(session, file_id, basis="retention")
-        except StorageConflict:
+    for file_id, owner_id in expired:
+        lock_folder_tree(session, owner_id)
+        file = _lock_file(session, file_id)
+        if file.status != "trashed":
             continue
+        apply_file_purged(session, file, actor_id=None, basis="retention")
         purged.append(file_id)
     return purged

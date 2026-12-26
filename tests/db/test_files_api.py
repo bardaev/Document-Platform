@@ -359,7 +359,15 @@ def test_files_list_owner_isolation_filters_and_preview(
         _one(files_app, "GET", "/api/v1/files", _bearer(other_token)).json()["items"][0]["name"]
         == "other.pdf"
     )
-    for header in (_bearer(owner_token), _bearer(admin_token), _bearer(other_token)):
+    r = _one(
+        files_app,
+        "GET",
+        f"/api/v1/files?owner_id={owner['id']}",
+        _bearer(owner_token),
+    )
+    assert r.status_code == 200
+    assert {i["name"] for i in r.json()["items"]} == names
+    for header in (_bearer(admin_token), _bearer(other_token)):
         r = _one(
             files_app,
             "GET",
@@ -367,6 +375,14 @@ def test_files_list_owner_isolation_filters_and_preview(
             header,
         )
         assert r.status_code == 403 and r.json()["error"]["code"] == "forbidden"
+    r = _one(
+        files_app,
+        "GET",
+        f"/api/v1/files?owner_id={admin['id']}&status=quarantined",
+        _bearer(admin_token),
+    )
+    assert r.status_code == 200
+    assert {i["name"] for i in r.json()["items"]} == {"admin-q.pdf"}
 
     # Folder filters.
     r = _one(files_app, "GET", "/api/v1/files?folder_id=root", _bearer(owner_token))
@@ -1170,6 +1186,133 @@ def test_download_safe_filename_mime_and_active_content(
     assert fallback.isascii() and "\r" not in fallback and "\n" not in fallback
     assert name not in r.headers.get("Content-Type", "")
     assert _audit_count(rw) == 1
+
+
+def test_preview_available_requires_ready_release_allowed_and_previewable(
+    files_app: object,
+    sm: object,
+    storage_root: Path,
+    rw: psycopg.Connection,
+    jwt_secret: str,
+) -> None:
+    owner = _user(rw)
+    admin = _user(rw, role="admin")
+    owner_token = _mint(jwt_secret, owner["id"], "user")
+    admin_token = _mint(jwt_secret, admin["id"], "admin")
+    ready = _file(
+        rw,
+        sm,
+        storage_root,
+        owner["id"],
+        "ready-preview.pdf",
+        mime_type="application/pdf",
+        scan_report={"format_key": "pdf"},
+    )
+    trashed = _file(
+        rw,
+        sm,
+        storage_root,
+        owner["id"],
+        "trashed-preview.pdf",
+        status="trashed",
+        trashed_at=datetime.now(UTC),
+        mime_type="application/pdf",
+        scan_report={"format_key": "pdf"},
+    )
+    quarantined = _file(
+        rw,
+        sm,
+        storage_root,
+        owner["id"],
+        "quarantined-preview.pdf",
+        status="quarantined",
+        scan_status="clean",
+        mime_type="application/pdf",
+        scan_report={"format_key": "pdf"},
+    )
+    infected = _file(
+        rw,
+        sm,
+        storage_root,
+        owner["id"],
+        "infected-preview.pdf",
+        infected_at=datetime.now(UTC),
+        mime_type="application/pdf",
+        scan_report={"format_key": "pdf"},
+    )
+    unverified = _file(
+        rw,
+        sm,
+        storage_root,
+        owner["id"],
+        "unverified-preview.pdf",
+        scan_history_verified=False,
+        mime_type="application/pdf",
+        scan_report={"format_key": "pdf"},
+    )
+    unsupported = _file(
+        rw,
+        sm,
+        storage_root,
+        owner["id"],
+        "unsupported-preview.zip",
+        mime_type="application/zip",
+        scan_report={"format_key": "zip"},
+    )
+    admin_ready = _file(
+        rw,
+        sm,
+        storage_root,
+        admin["id"],
+        "admin-ready.pdf",
+        mime_type="application/pdf",
+        scan_report={"format_key": "pdf"},
+    )
+
+    expectations = {
+        ready["id"]: True,
+        trashed["id"]: False,
+        quarantined["id"]: False,
+        infected["id"]: False,
+        unverified["id"]: False,
+        unsupported["id"]: False,
+    }
+    for file_id, expected in expectations.items():
+        r = _one(files_app, "GET", f"/api/v1/files/{file_id}", _bearer(owner_token))
+        assert r.status_code == 200, file_id
+        assert r.json()["preview_available"] is expected, file_id
+
+    r = _one(files_app, "GET", "/api/v1/files", _bearer(owner_token))
+    listed = {item["id"]: item["preview_available"] for item in r.json()["items"]}
+    assert listed == {
+        ready["id"]: True,
+        infected["id"]: False,
+        unverified["id"]: False,
+        unsupported["id"]: False,
+    }
+    r = _one(files_app, "GET", "/api/v1/files?status=trashed", _bearer(owner_token))
+    assert {i["id"]: i["preview_available"] for i in r.json()["items"]} == {trashed["id"]: False}
+    r = _one(
+        files_app,
+        "GET",
+        "/api/v1/files?status=quarantined",
+        _bearer(admin_token),
+    )
+    assert {i["id"]: i["preview_available"] for i in r.json()["items"]} == {}
+    r = _one(
+        files_app,
+        "GET",
+        f"/api/v1/files/{quarantined['id']}",
+        _bearer(admin_token),
+    )
+    assert r.status_code == 404  # foreign metadata for admin (owner-only)
+    r = _one(
+        files_app,
+        "GET",
+        f"/api/v1/files/{admin_ready['id']}",
+        _bearer(admin_token),
+    )
+    assert r.status_code == 200 and r.json()["preview_available"] is True
 
 
 def test_download_redis_limiter_slots_and_fail_open(

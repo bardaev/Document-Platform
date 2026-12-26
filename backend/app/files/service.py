@@ -78,7 +78,11 @@ def _preview_format(file: File) -> str | None:
 
 
 def file_metadata(file: File) -> FileMetadata:
-    preview_available = release_allowed(file) and _preview_format(file) in _PREVIEWABLE_FORMATS
+    preview_available = (
+        str(file.status) == "ready"
+        and release_allowed(file)
+        and _preview_format(file) in _PREVIEWABLE_FORMATS
+    )
     return FileMetadata(
         id=file.id,
         name=file.name,
@@ -107,9 +111,9 @@ def _validate_owner_param(principal: Principal, owner_id: str | None) -> uuid.UU
     if owner_id is None:
         return principal.user_id
     target = _parse_uuid(owner_id, field="owner_id")
-    # D-049-O1 (files:read:any) is proposed/open and not granted to anyone;
-    # non-admin cannot use the cross-owner parameter either.
-    if principal.role != "admin" or target != principal.user_id:
+    # D-049-O1 (files:read:any) is proposed/open and not granted to anyone:
+    # explicit own owner_id is allowed, any other owner (including admin) is 403.
+    if target != principal.user_id:
         raise FilesError(403, "forbidden", "Cross-owner read is not permitted")
     return target
 

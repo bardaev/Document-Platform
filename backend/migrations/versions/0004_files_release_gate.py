@@ -29,9 +29,12 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # Serialize DDL+backfill with any concurrent writer; the transaction is
-    # committed atomically by Alembic (PostgreSQL transactional DDL).
-    op.execute("LOCK TABLE files IN ACCESS EXCLUSIVE MODE")
+    # Render the runbook lock order (architecture §19.3 / UPDATE_MANAGEMENT
+    # §4.1) and serialize DDL+backfill with any concurrent writer. Alembic
+    # commits/rolls back the transaction atomically (PostgreSQL DDL).
+    op.execute("LOCK TABLE files, folders IN ACCESS EXCLUSIVE MODE")
+    bind = op.get_bind()
+    files_before = bind.execute(sa.text("SELECT count(*) FROM files")).scalar_one()
     op.add_column(
         "files",
         sa.Column("infected_at", sa.DateTime(timezone=True), nullable=True),
@@ -58,18 +61,15 @@ def upgrade() -> None:
     # Every row that existed before this migration is legacy: even clean/ready
     # rows cannot prove the absence of past infections -> permanent fail-closed.
     op.execute("UPDATE files SET scan_history_verified = false")
-    op.execute(
-        """
-        DO $$
-        BEGIN
-            IF EXISTS (SELECT 1 FROM files WHERE scan_history_verified) THEN
-                RAISE EXCEPTION
-                    'migration 0004: legacy files must have scan_history_verified=false';
-            END IF;
-        END
-        $$;
-        """
-    )
+    files_after = bind.execute(sa.text("SELECT count(*) FROM files")).scalar_one()
+    legacy_verified = bind.execute(
+        sa.text("SELECT count(*) FROM files WHERE scan_history_verified")
+    ).scalar_one()
+    if files_after != files_before or legacy_verified != 0:
+        raise RuntimeError(
+            "migration 0004 invariant violation: "
+            f"files {files_before}->{files_after}, legacy_verified={legacy_verified}"
+        )
 
 
 def downgrade() -> None:

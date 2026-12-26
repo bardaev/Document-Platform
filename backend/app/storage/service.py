@@ -33,6 +33,7 @@ from app.storage import cleanup, gc, integrity, locking, refs, trash
 from app.storage.errors import (
     InvalidPath,
     ObjectNotFound,
+    ScanBlocked,
     ScanFailed,
     StorageConflict,
     StorageError,
@@ -216,11 +217,18 @@ class StorageManager:
             deduplicated=deduplicated,
         )
 
+    @staticmethod
+    def _ensure_release_allowed(file: File) -> None:
+        """Permanent D-049-O3 markers block all automatic promotion to ready."""
+        if file.infected_at is not None or file.scan_history_verified is not True:
+            raise ScanBlocked("file is release-blocked")
+
     def complete_promote(self, session: Session, file_id: uuid.UUID) -> PromoteResult:
         """Recovery: finish a quarantined file whose scan passed but commit/seal crashed."""
         file = session.get(File, file_id)
         if file is None:
             raise ObjectNotFound(f"file row missing: {file_id}")
+        self._ensure_release_allowed(file)
         if file.status == "ready" and file.object_id is not None:
             obj = session.get(Object, file.object_id)
             if obj is not None:
@@ -314,6 +322,7 @@ class StorageManager:
         file = session.get(File, file_id)
         if file is None:
             raise ObjectNotFound(f"file row missing: {file_id}")
+        self._ensure_release_allowed(file)
         if file.status == "ready" and file.object_id is not None:
             obj = session.get(Object, file.object_id)
             if obj is not None:
@@ -357,6 +366,9 @@ class StorageManager:
         source: Path | None = None,
     ) -> Object:
         from app.storage.paths import object_relpath
+
+        # Defense in depth: no caller may attach a release-blocked file.
+        self._ensure_release_allowed(file)
 
         # Per-SHA advisory lock FIRST (global order: advisory -> row -> flock,
         # see app/storage/locking.py). Shared with GC and orphan cleanup; it

@@ -260,8 +260,12 @@ def _ensure_restore_allowed(file: File) -> None:
         raise StorageConflict("file is release-blocked")
 
 
-def _validate_parent_folder(parent: Folder | None) -> None:
-    if parent is None or getattr(parent, "deleted_at", None) is not None:
+def _validate_parent_folder(parent: Folder | None, *, owner_id: uuid.UUID) -> None:
+    if parent is None:
+        raise StorageGone("parent folder gone")
+    if parent.owner_id != owner_id:
+        raise StorageConflict("parent folder owner mismatch")
+    if getattr(parent, "deleted_at", None) is not None:
         raise StorageGone("parent folder gone")
     if parent.trashed_at is not None:
         raise StorageConflict("parent folder is trashed")
@@ -301,7 +305,7 @@ def restore_file(
         raise StorageConflict(f"only trashed files can be restored (status={file.status})")
     _ensure_restore_allowed(file)
     if folder_id is not None:
-        _validate_parent_folder(parent)
+        _validate_parent_folder(parent, owner_id=file.owner_id)
     require_restore_object(session, file, store)
     if ready_name_conflict(
         session,

@@ -13,6 +13,8 @@ from app.files.service import (
     restore_block_reason,
     validate_restore_parent,
 )
+from app.storage.errors import StorageConflict, StorageGone
+from app.storage.trash import _validate_parent_folder
 
 
 def test_file_update_request_strict_schema() -> None:
@@ -64,3 +66,45 @@ def test_validate_restore_parent_states() -> None:
         validate_restore_parent(trashed)  # type: ignore[arg-type]
     assert exc.value.status == 409 and exc.value.code == "conflict"
     assert exc.value.details == {"reason": "parent_trashed"}
+
+
+def test_validate_restore_parent_rejects_foreign_owner_idor_safe() -> None:
+    now = datetime.now(UTC)
+    owner_id = uuid4()
+    other_id = uuid4()
+    active = SimpleNamespace(owner_id=owner_id, trashed_at=None, deleted_at=None)
+    validate_restore_parent(active, owner_id=owner_id)  # type: ignore[arg-type]
+
+    foreign = SimpleNamespace(owner_id=other_id, trashed_at=None, deleted_at=None)
+    with pytest.raises(FilesError) as exc:
+        validate_restore_parent(foreign, owner_id=owner_id)  # type: ignore[arg-type]
+    assert exc.value.status == 404 and exc.value.code == "not_found"
+    assert exc.value.message == "Parent folder not found"
+
+    # A foreign folder's trashed/deleted state must not leak through a different error.
+    foreign_trashed = SimpleNamespace(owner_id=other_id, trashed_at=now, deleted_at=now)
+    with pytest.raises(FilesError) as exc:
+        validate_restore_parent(foreign_trashed, owner_id=owner_id)  # type: ignore[arg-type]
+    assert exc.value.status == 404 and exc.value.code == "not_found"
+
+
+def test_storage_validate_parent_folder_rejects_foreign_owner() -> None:
+    now = datetime.now(UTC)
+    owner_id = uuid4()
+    other_id = uuid4()
+    active = SimpleNamespace(owner_id=owner_id, trashed_at=None, deleted_at=None)
+    _validate_parent_folder(active, owner_id=owner_id)  # type: ignore[arg-type]
+
+    foreign = SimpleNamespace(owner_id=other_id, trashed_at=None, deleted_at=None)
+    with pytest.raises(StorageConflict):
+        _validate_parent_folder(foreign, owner_id=owner_id)  # type: ignore[arg-type]
+
+    # Normal storage-level semantics preserved for matching-owner parents.
+    with pytest.raises(StorageGone):
+        _validate_parent_folder(None, owner_id=owner_id)
+    deleted = SimpleNamespace(owner_id=owner_id, trashed_at=now, deleted_at=now)
+    with pytest.raises(StorageGone):
+        _validate_parent_folder(deleted, owner_id=owner_id)  # type: ignore[arg-type]
+    trashed = SimpleNamespace(owner_id=owner_id, trashed_at=now, deleted_at=None)
+    with pytest.raises(StorageConflict):
+        _validate_parent_folder(trashed, owner_id=owner_id)  # type: ignore[arg-type]

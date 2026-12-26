@@ -844,8 +844,12 @@ def restore_block_reason(file: File) -> str | None:
     return None
 
 
-def validate_restore_parent(parent: Folder | None) -> None:
-    if parent is None or getattr(parent, "deleted_at", None) is not None:
+def validate_restore_parent(parent: Folder | None, *, owner_id: uuid.UUID | None = None) -> None:
+    if parent is None:
+        raise FilesError(410, "gone", "Parent folder is gone")
+    if owner_id is not None and parent.owner_id != owner_id:
+        raise FilesError(404, "not_found", "Parent folder not found")
+    if getattr(parent, "deleted_at", None) is not None:
         raise FilesError(410, "gone", "Parent folder is gone")
     if parent.trashed_at is not None:
         raise FilesError(
@@ -896,7 +900,7 @@ def restore_owned_file(
             details={"reason": reason},
         )
     if folder_id is not None:
-        validate_restore_parent(parent)
+        validate_restore_parent(parent, owner_id=principal.user_id)
     try:
         trash_ops.require_restore_object(session, file, store)
     except StorageGone:

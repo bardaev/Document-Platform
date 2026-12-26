@@ -1399,3 +1399,59 @@ def test_concurrent_move_name_conflict_under_locks(
     assert in_target == 1
     assert len(_events(rw, type="file.moved")) == 1
     assert len(_audit(rw, "file.move")) == 1
+
+
+def test_restore_rejects_foreign_parent_folder_without_side_effects(
+    mutations_app: object,
+    sm: object,
+    storage_root: Path,
+    rw: psycopg.Connection,
+    jwt_secret: str,
+) -> None:
+    owner = _user(rw)
+    other = _user(rw)
+    token = _mint(jwt_secret, owner["id"])
+    foreign_folder = _folder(rw, other["id"], "foreign-parent")
+    item = _file(rw, sm, storage_root, owner["id"], "legacy-foreign-parent.pdf")
+    trash = _request(mutations_app, "POST", f"/api/v1/files/{item['id']}/trash", token=token)
+    assert trash.status_code == 200
+
+    # Simulate inconsistent/legacy data pointing the trashed file at another
+    # owner's folder; ownership is not representable through the API itself.
+    rw.execute(
+        "UPDATE files SET folder_id = %s WHERE id = %s",
+        (foreign_folder, item["id"]),
+    )
+    before_state = _state(rw, str(item["id"]))
+    refs_before = _ref_count(rw, str(item["object_id"]))
+    events_before = _events(rw)
+    audit_before = _audit(rw)
+    batches_before = rw.execute(
+        "SELECT id, owner_id, root_type, root_id, actor_id, created_at "
+        "FROM trash_batches ORDER BY id"
+    ).fetchall()
+
+    resp = _request(
+        mutations_app,
+        "POST",
+        f"/api/v1/files/{item['id']}/restore",
+        token=token,
+        json_body=_UNSET,
+    )
+    assert resp.status_code == 404
+    body = resp.json()["error"]
+    assert body["code"] == "not_found"
+    assert body["message"] == "Parent folder not found"
+    assert _state(rw, str(item["id"])) == before_state
+    assert _state(rw, str(item["id"]))[0] == "trashed"
+    assert str(_state(rw, str(item["id"]))[2]) == foreign_folder
+    assert _ref_count(rw, str(item["object_id"])) == refs_before
+    assert _events(rw) == events_before
+    assert _audit(rw) == audit_before
+    assert (
+        rw.execute(
+            "SELECT id, owner_id, root_type, root_id, actor_id, created_at "
+            "FROM trash_batches ORDER BY id"
+        ).fetchall()
+        == batches_before
+    )

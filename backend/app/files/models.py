@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     Enum,
@@ -110,6 +111,10 @@ class File(Base):
     status: Mapped[str] = mapped_column(FileStatus, nullable=False, server_default="staged")
     scan_status: Mapped[str] = mapped_column(ScanStatus, nullable=False, server_default="pending")
     scan_report: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    infected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    scan_history_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
     source: Mapped[str] = mapped_column(Text, nullable=False, server_default="upload")
     # Cyclic FK files -> jobs (jobs links back via job_inputs/job_outputs):
     # created via ALTER TABLE after both tables exist (use_alter).

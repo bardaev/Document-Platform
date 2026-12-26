@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -256,12 +256,22 @@ class StorageManager:
             scan_status=file.scan_status,
         )
 
+    def _record_scan_report(self, session: Session, file: File, report: ScanReport) -> None:
+        """Persist scan fields; infected verdict sets the permanent marker monotonically."""
+        file.scan_report = report.model_dump()
+        file.scan_status = report.scan_status
+        if report.scan_status == "infected":
+            session.execute(
+                update(File)
+                .where(File.id == file.id)
+                .values(infected_at=func.coalesce(File.infected_at, func.now()))
+            )
+
     def _finalize_blocked(self, session: Session, file: File, report: ScanReport) -> PromoteResult:
         """Persist a non-ready scan verdict (quarantined / scan_failed + audit)."""
-        file.scan_report = report.model_dump()
         if report.mime:
             file.mime_type = report.mime
-        file.scan_status = report.scan_status
+        self._record_scan_report(session, file, report)
         event_type = "file.scan_failed" if report.scan_status == "error" else "file.quarantined"
         outbox.emit(
             session,
@@ -332,8 +342,7 @@ class StorageManager:
         if not quarantine_path.is_file():
             raise ObjectNotFound("quarantine file missing")
         report = self._scan(quarantine_path, file.declared_ext, session)
-        file.scan_report = report.model_dump()
-        file.scan_status = report.scan_status
+        self._record_scan_report(session, file, report)
         session.commit()
         return report
 
@@ -381,8 +390,7 @@ class StorageManager:
         refs.incref(session, obj.id)
         file.object_id = obj.id
         file.status = "ready"
-        file.scan_status = report.scan_status
-        file.scan_report = report.model_dump()
+        self._record_scan_report(session, file, report)
         outbox.emit(
             session,
             type="file.ready",

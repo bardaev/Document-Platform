@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 
@@ -52,6 +51,12 @@ from app.storage.paths import sanitize_name
 
 _FOLDER_STATUSES = {"active", "trashed"}
 _FOLDER_SORTS = {"name", "created_at", "updated_at"}
+
+# Compatibility tree=1 snapshot limits (API_SPECIFICATION.md §4.4): root depth
+# is 1. Both bounds are inclusive; exceeding either is 413 tree_too_large and
+# is checked with SQL aggregates before loading rows into memory.
+MAX_TREE_NODES = 1000
+MAX_TREE_DEPTH = 32
 
 
 def _sanitize_folder_name(name: str) -> str:
@@ -225,27 +230,78 @@ def _resolve_parent_filter(
 
 
 def _build_tree(folders: list[Folder], sort_field: str, descending: bool) -> list[FolderTreeNode]:
-    children: dict[uuid.UUID | None, list[Folder]] = defaultdict(list)
-    for folder in folders:
-        children[folder.parent_id].append(folder)
-
-    def build(folder: Folder) -> FolderTreeNode:
-        summary = _folder_summary(folder)
-        node = FolderTreeNode(**summary.model_dump(), children=[])
-        child_rows = sorted(
-            children.get(folder.id, []),
-            key=lambda f: ((getattr(f, sort_field)), f.id),
-            reverse=descending,
-        )
-        node.children = [build(child) for child in child_rows]
-        return node
-
-    roots = sorted(
-        children.get(None, []),
-        key=lambda f: ((getattr(f, sort_field)), f.id),
+    ordered = sorted(
+        folders,
+        key=lambda f: (getattr(f, sort_field), f.id),
         reverse=descending,
     )
-    return [build(root) for root in roots]
+    nodes: dict[uuid.UUID, FolderTreeNode] = {}
+    for folder in ordered:
+        summary = _folder_summary(folder)
+        nodes[folder.id] = FolderTreeNode(**summary.model_dump(), children=[])
+    roots: list[FolderTreeNode] = []
+    for folder in ordered:
+        node = nodes[folder.id]
+        if folder.parent_id is None:
+            roots.append(node)
+        elif folder.parent_id in nodes:
+            nodes[folder.parent_id].children.append(node)
+    return roots
+
+
+def _tree_too_large() -> FilesError:
+    return FilesError(
+        413,
+        "tree_too_large",
+        (
+            "Folder tree exceeds the maximum allowed size "
+            f"({MAX_TREE_NODES} nodes, depth {MAX_TREE_DEPTH})"
+        ),
+        details={"max_nodes": MAX_TREE_NODES, "max_depth": MAX_TREE_DEPTH},
+    )
+
+
+def _enforce_tree_limits(session: Session, owner_id: uuid.UUID) -> None:
+    node_count = int(
+        session.execute(
+            select(func.count())
+            .select_from(Folder)
+            .where(
+                Folder.owner_id == owner_id,
+                Folder.trashed_at.is_(None),
+                Folder.deleted_at.is_(None),
+            )
+        ).scalar_one()
+    )
+    if node_count > MAX_TREE_NODES:
+        raise _tree_too_large()
+    max_depth = int(
+        session.execute(
+            text(
+                """
+                WITH RECURSIVE tree(id, depth) AS (
+                    SELECT id, 1 FROM folders
+                    WHERE owner_id = :owner
+                      AND parent_id IS NULL
+                      AND trashed_at IS NULL
+                      AND deleted_at IS NULL
+                    UNION ALL
+                    SELECT f.id, t.depth + 1
+                    FROM folders f
+                    JOIN tree t ON f.parent_id = t.id
+                    WHERE f.owner_id = :owner
+                      AND f.trashed_at IS NULL
+                      AND f.deleted_at IS NULL
+                      AND t.depth <= :max_depth
+                )
+                SELECT COALESCE(max(depth), 0) FROM tree
+                """
+            ),
+            {"owner": owner_id, "max_depth": MAX_TREE_DEPTH},
+        ).scalar_one()
+    )
+    if max_depth > MAX_TREE_DEPTH:
+        raise _tree_too_large()
 
 
 def list_folders(
@@ -296,6 +352,7 @@ def list_folders(
             )
         field, descending, _ = _normalize_folder_sort(sort)
         lock_folder_tree(session, owner)
+        _enforce_tree_limits(session, owner)
         column = {
             "name": Folder.name,
             "created_at": Folder.created_at,

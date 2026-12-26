@@ -9,10 +9,13 @@ from pydantic import ValidationError
 
 from app.files.folders_schemas import FolderCreateRequest, FolderUpdateRequest
 from app.files.folders_service import (
+    MAX_TREE_DEPTH,
+    MAX_TREE_NODES,
     _build_tree,
     _folder_cursor_scope,
     _folder_cursor_value,
     _normalize_folder_sort,
+    _tree_too_large,
     _validate_folder_status,
 )
 from app.files.service import FilesError
@@ -97,3 +100,37 @@ def test_build_tree_nesting_and_order() -> None:
     desc = _build_tree(folders, "name", True)  # type: ignore[arg-type]
     assert [n.name for n in desc] == ["b", "a"]
     assert [c.name for c in desc[1].children] == ["child2", "child1"]
+
+
+def test_build_tree_handles_deep_chain_iteratively() -> None:
+    owner = uuid4()
+    now = datetime.now(UTC)
+    folders = []
+    parent_id = None
+    for index in range(200):
+        folder = SimpleNamespace(
+            id=uuid4(),
+            owner_id=owner,
+            parent_id=parent_id,
+            name=f"{index:04d}",
+            created_at=now,
+            updated_at=now,
+            trashed_at=None,
+        )
+        folders.append(folder)
+        parent_id = folder.id
+    tree = _build_tree(folders, "name", False)  # type: ignore[arg-type]
+    depth = 1
+    node = tree[0]
+    while node.children:
+        node = node.children[0]
+        depth += 1
+    assert depth == 200 and node.name == "0199"
+
+
+def test_tree_too_large_error_contract() -> None:
+    exc = _tree_too_large()
+    assert exc.status == 413
+    assert exc.code == "tree_too_large"
+    assert exc.details == {"max_nodes": MAX_TREE_NODES, "max_depth": MAX_TREE_DEPTH}
+    assert str(MAX_TREE_NODES) in exc.message and str(MAX_TREE_DEPTH) in exc.message

@@ -1064,3 +1064,121 @@ def test_folders_concurrent_moves_cycles_name_conflict_and_advisory_lock(
         assert result_box and result_box[0].name == "unlocked"
     finally:
         blocker.close()
+
+
+def test_tree_limit_nodes_boundary_error_and_level_list_unaffected(
+    folders_app: object,
+    rw: psycopg.Connection,
+    jwt_secret: str,
+) -> None:
+    owner = _user(rw)
+    token = _mint(jwt_secret, owner["id"])
+    rw.execute(
+        "INSERT INTO folders (owner_id, name) "
+        "SELECT %s, 'node-' || lpad(g::text, 5, '0') "
+        "FROM generate_series(1, 1000) AS g",
+        (owner["id"],),
+    )
+
+    at_limit = _request(folders_app, "GET", "/api/v1/folders?tree=1", token=token)
+    assert at_limit.status_code == 200, at_limit.text
+    body = at_limit.json()
+    assert body["next_cursor"] is None
+    assert len(body["items"]) == 1000
+    assert all(item["parent_id"] is None for item in body["items"])
+    assert [item["name"] for item in body["items"][:2]] == [
+        "node-00001",
+        "node-00002",
+    ]
+
+    rw.execute(
+        "INSERT INTO folders (owner_id, name) VALUES (%s, 'overflow-node')",
+        (owner["id"],),
+    )
+    over_limit = _request(folders_app, "GET", "/api/v1/folders?tree=1", token=token)
+    assert over_limit.status_code == 413, over_limit.text
+    error_body = over_limit.json()
+    assert set(error_body) == {"error"}
+    error = error_body["error"]
+    assert error["code"] == "tree_too_large"
+    assert error["details"] == {"max_nodes": 1000, "max_depth": 32}
+    assert "1000" in error["message"] and "32" in error["message"]
+    assert "items" not in error_body and "children" not in over_limit.text
+
+    # Ordinary level-by-level list + cursor pagination is not limited by tree=1.
+    seen: list[str] = []
+    cursor: str | None = None
+    for _ in range(10):
+        path = "/api/v1/folders?limit=200"
+        if cursor is not None:
+            path += "&cursor=" + urllib.parse.quote(cursor)
+        page = _request(folders_app, "GET", path, token=token)
+        assert page.status_code == 200, page.text
+        page_body = page.json()
+        assert len(page_body["items"]) <= 200
+        seen.extend(item["id"] for item in page_body["items"])
+        cursor = page_body["next_cursor"]
+        if cursor is None:
+            break
+    assert cursor is None
+    assert len(seen) == 1001 and len(set(seen)) == 1001
+
+
+def test_tree_limit_depth_boundary_and_deep_chain_no_recursion(
+    folders_app: object,
+    rw: psycopg.Connection,
+    jwt_secret: str,
+) -> None:
+    owner = _user(rw)
+    token = _mint(jwt_secret, owner["id"])
+    parent: str | None = None
+    chain: list[str] = []
+    for index in range(32):
+        folder_id = str(uuid.uuid4())
+        rw.execute(
+            "INSERT INTO folders (id, owner_id, parent_id, name) VALUES (%s, %s, %s, %s)",
+            (folder_id, owner["id"], parent, f"depth-{index:03d}"),
+        )
+        chain.append(folder_id)
+        parent = folder_id
+
+    at_depth_limit = _request(folders_app, "GET", "/api/v1/folders?tree=1", token=token)
+    assert at_depth_limit.status_code == 200, at_depth_limit.text
+    node = at_depth_limit.json()["items"][0]
+    depth = 1
+    while node["children"]:
+        node = node["children"][0]
+        depth += 1
+    assert depth == 32 and node["id"] == chain[-1]
+
+    child_33 = str(uuid.uuid4())
+    rw.execute(
+        "INSERT INTO folders (id, owner_id, parent_id, name) VALUES (%s, %s, %s, 'depth-032')",
+        (child_33, owner["id"], parent),
+    )
+    over_depth = _request(folders_app, "GET", "/api/v1/folders?tree=1", token=token)
+    assert over_depth.status_code == 413, over_depth.text
+    error = over_depth.json()
+    assert set(error) == {"error"}
+    assert error["error"]["code"] == "tree_too_large"
+    assert error["error"]["details"] == {"max_nodes": 1000, "max_depth": 32}
+    assert "children" not in over_depth.text
+
+    # A much deeper chain (still below node limit) is rejected early without
+    # Python recursion or partial response.
+    deep_owner = _user(rw)
+    deep_token = _mint(jwt_secret, deep_owner["id"])
+    deep_parent: str | None = None
+    for index in range(200):
+        folder_id = str(uuid.uuid4())
+        rw.execute(
+            "INSERT INTO folders (id, owner_id, parent_id, name) VALUES (%s, %s, %s, %s)",
+            (folder_id, deep_owner["id"], deep_parent, f"deep-{index:03d}"),
+        )
+        deep_parent = folder_id
+    deep_resp = _request(folders_app, "GET", "/api/v1/folders?tree=1", token=deep_token)
+    assert deep_resp.status_code == 413, deep_resp.text
+    deep_body = deep_resp.json()
+    assert set(deep_body) == {"error"}
+    assert deep_body["error"]["code"] == "tree_too_large"
+    assert "items" not in deep_body and "children" not in deep_resp.text

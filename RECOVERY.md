@@ -34,12 +34,12 @@
 Каждые 30 с (maintenance):
 
 1. `SELECT jobs WHERE status IN ('processing','validating') AND lease_expires_at < now()`.
-2. Для каждой: транзакция — attempts < max → `retrying` (error.code=`worker_lost`, next_retry_at=backoff) + outbox; иначе → `failed`. Запись `job_attempts` закрывается (status, worker_lost).
+2. Для каждой: транзакция с блокировкой строки `jobs FOR UPDATE` (J; ordered job_id) — перечитать `status`, `lease_expires_at`, `lease_token` под lock; если lease всё ещё истёк: attempts < max → `retrying` (error.code=`worker_lost`, next_retry_at=backoff) + outbox; иначе → `failed`. Запись `job_attempts` закрывается (status, worker_lost). Recovery не меняет строку, пока её держит Gate 2/Gate 3; ждёт освобождения J (только короткая tx open/hardlink или promote), затем перечитывает актуальные поля. Если lease сменился/продлён до получения lock — recovery не трогает строку.
 3. `cancel_requested` с истёкшим lease → `cancelled`.
 4. Осиротевшие workdir этих задач — очистка (задача будет перезапущена с чистого каталога).
 5. > 3 lease expirations за 5 мин → alert critical (нестабильность Worker/хоста).
 
-Heartbeat Worker: каждые 15 с продлевает lease на 60 с отдельным потоком; если heartbeat не может продлить (БД недоступна) — Worker приостанавливает запуск новых шагов и завершает текущий subprocess безопасно (не пишет результат без валидного lease).
+Heartbeat Worker: каждые 15 с продлевает lease на 60 с отдельным потоком; продление выполняется условным `UPDATE ... WHERE id=:job_id AND lease_token=:token AND status IN ('validating','processing') AND lease_expires_at > clock_timestamp()` (строка `jobs FOR UPDATE`/row lock); **истёкший lease не продлевается/не оживляется**. Если heartbeat не может продлить (0 строк/БД недоступна) — Worker считает lease потерянным, приостанавливает запуск новых шагов, очищает собственный workdir и завершает текущий subprocess безопасно (не пишет результат/события/attempts и не открывает новые входы без валидного lease). Stale Worker не меняет `jobs.status/error/attempts` и `job_attempts` нового attempt — его отказ no-op (Gate 2/3 Case B).
 
 ## 3. Startup reconciliation
 
@@ -50,9 +50,9 @@ Heartbeat Worker: каждые 15 с продлевает lease на 60 с от�
 4. Dispatch sweep: queued-задачи без прогресса > 5 мин → повторная диспетчеризация.
 
 При старте `worker`:
-1. Регистрация worker_id; проверка своих «зависших» lease (предыдущий incarnation) — sweep заберёт.
+1. Регистрация worker_id; проверка своих «зависших» lease (предыдущий incarnation) — sweep заберёт. Перед захватом нового lease/чтением проверять Gate 1/2/3 (`processing_allowed`, J lock/lease/`clock_timestamp`).
 2. Проверка sandbox-окружения (cgroup delegation mode, лимиты, workdir).
-3. Готовность к приёму (prefetch 1).
+3. Готовность к приёму (prefetch 1). **В период stop-the-world migration 0004/0005 (§19.3) Worker стартует maintenance/readiness-only: не захватывает lease, не consume, не пишет; только readiness.**
 
 При старте `tusd`: сессии в staging сверяются с upload_sessions; expired — termination.
 

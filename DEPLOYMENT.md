@@ -267,6 +267,8 @@ TLS-режимы (SECURITY.md §3, D-031): **public — целевой** (дом
 
 Restart policy: `unless-stopped`; healthcheck-зависимости через `depends_on.condition`. Порядок остановки обратный (caddy → workers drain → api → scheduler → tusd → clamav → redis → postgres).
 
+**Особый порядок для migration 0004/0005 File Manager (D-048/D-049-O3):** обычный порядок §6 и rolling-обновление здесь неприменимы. Применять только stop-the-world процедуру `docs/architecture/STAGE_5_4_FILE_MANAGER_ARCHITECTURE.md` §19.3 и `UPDATE_MANAGEMENT.md` §4.1: maintenance + ingress/DB write fence → остановка всех старых API-инстансов/tusd/hooks/workers/scanner/scheduler/recovery/preview → проверка quiescence → migration под `LOCK TABLE files, folders IN ACCESS EXCLUSIVE` и инвариантом `scan_history_verified=true = 0` → rollout новой версии в paused/readiness-only → readiness всех API/Worker/hooks/scanner → возобновление. Partial rollout/ошибка → fence не снимается; `DEFAULT true` не считается доказательством; старые writer'ы никогда не возобновляются.
+
 ## 7. Логирование
 
 - Приложение: JSON-логи (request_id/job_id) → stdout + `/srv/document-platform/logs/<service>.log`; ротация 50 MB × 5 (встроенная или logrotate).
@@ -277,7 +279,7 @@ Restart policy: `unless-stopped`; healthcheck-зависимости через 
 
 ## 8. Операционные процедуры
 
-- **Перезапуск сервиса**: `docker compose restart <svc>`; worker — drain (перестать принимать, дождаться текущих) через maintenance-режим при обновлении.
+- **Перезапуск сервиса**: `docker compose restart <svc>`; worker — drain (перестать принимать, дождаться текущих) через maintenance-режим при обновлении. Для migration 0004/0005: maintenance-режим + остановка всех старых API/tusd/hooks/workers/scanner/recovery/preview и DB write fence обязательны (§6/UPDATE_MANAGEMENT §4.1).
 - **Ротация JWT (D-045)** — штатная процедура через Compose secrets (без ручных правок контейнеров; оба файла смонтированы в api: `deploy/secrets/jwt_secret` → `/run/secrets/jwt_secret` и `deploy/secrets/jwt_secret_previous` → `/run/secrets/jwt_secret_previous`; пустой placeholder `jwt_secret_previous` создаёт `make secrets-init`, пока `DP_JWT_PREVIOUS_KID` пуст — файл игнорируется):
   1. Скопировать старый ключ в previous: `cat deploy/secrets/jwt_secret > deploy/secrets/jwt_secret_previous`.
   2. Сгенерировать новый текущий ключ: `openssl rand -base64 48 > deploy/secrets/jwt_secret`.

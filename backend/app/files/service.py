@@ -275,7 +275,9 @@ def _resolve_folder_filter(
     folder = session.get(Folder, folder_uuid)
     if folder is None or folder.owner_id != owner_id:
         raise FilesError(404, "not_found", "Folder not found")
-    if status in ("ready", "quarantined") and folder.trashed_at is not None:
+    if status in ("ready", "quarantined") and (
+        folder.trashed_at is not None or folder.deleted_at is not None
+    ):
         raise FilesError(404, "not_found", "Folder not found")
     return folder_uuid, str(folder_uuid)
 
@@ -661,11 +663,7 @@ def _lock_folders_ordered(session: Session, folder_ids: set[uuid.UUID]) -> dict[
 
 
 def _is_active_folder(folder: Folder | None) -> bool:
-    return (
-        folder is not None
-        and folder.trashed_at is None
-        and getattr(folder, "deleted_at", None) is None
-    )
+    return folder is not None and folder.trashed_at is None and folder.deleted_at is None
 
 
 def patch_owned_file(

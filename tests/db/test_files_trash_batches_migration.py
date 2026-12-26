@@ -40,7 +40,7 @@ def test_migration_0005_empty_db_schema_and_downgrade(migrator: psycopg.Connecti
     try:
         assert _schema_state(migrator) == {"table": None, "files_trash_batch_id": False}
         command.upgrade(ALEMBIC_CFG, "head")
-        assert migrator.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005"
+        assert migrator.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006"
         assert _schema_state(migrator)["table"] == "trash_batches"
         assert _schema_state(migrator)["files_trash_batch_id"] is True
 
@@ -242,7 +242,7 @@ def test_migration_0005_legacy_backfill_and_downgrade_preserves_files(
 
         command.upgrade(ALEMBIC_CFG, "head")
 
-        assert rw.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005"
+        assert rw.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006"
         assert _file_snapshot(rw) == before
         batches = {
             str(r[0]): (str(r[1]), str(r[2]), r[3], r[4], r[5])

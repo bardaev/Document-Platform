@@ -15,7 +15,6 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Text,
-    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import CHAR, JSONB, UUID
@@ -40,14 +39,41 @@ class Folder(Base):
     __tablename__ = "folders"
     __table_args__ = (
         CheckConstraint("length(name) BETWEEN 1 AND 255", name="name_length"),
-        # NULLS NOT DISTINCT (PG15+): root folders (parent_id IS NULL) must also
-        # enforce per-owner name uniqueness (DATABASE.md §3.4).
-        UniqueConstraint(
+        CheckConstraint(
+            "deleted_at IS NULL OR trashed_at IS NOT NULL",
+            name="deleted_requires_trashed",
+        ),
+        CheckConstraint(
+            "trashed_at IS NULL OR trash_batch_id IS NOT NULL",
+            name="trashed_requires_batch",
+        ),
+        # Active-folder namespace only; trashed/deleted names are not reserved.
+        # NULLS NOT DISTINCT (PG15+) covers root folders (parent_id IS NULL).
+        Index(
+            "ux_folders_active_name",
             "owner_id",
             "parent_id",
             "name",
-            name="uq_folders_owner_parent_name",
+            unique=True,
+            postgresql_where=text("trashed_at IS NULL AND deleted_at IS NULL"),
             postgresql_nulls_not_distinct=True,
+        ),
+        Index(
+            "ix_folders_trash_batch",
+            "trash_batch_id",
+            postgresql_where=text("trash_batch_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_folders_owner_trashed",
+            "owner_id",
+            "trashed_at",
+            postgresql_where=text("trashed_at IS NOT NULL AND deleted_at IS NULL"),
+        ),
+        Index(
+            "ix_folders_owner_parent_trashed",
+            "owner_id",
+            "parent_id",
+            postgresql_where=text("trashed_at IS NOT NULL AND deleted_at IS NULL"),
         ),
     )
 
@@ -68,6 +94,10 @@ class Folder(Base):
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
     trashed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    trash_batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("trash_batches.id", ondelete="RESTRICT")
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class TrashBatch(Base):
@@ -125,6 +155,14 @@ class File(Base):
             "trash_batch_id",
             postgresql_where=text("trash_batch_id IS NOT NULL"),
         ),
+        Index(
+            "ix_files_owner_folder_status_created",
+            "owner_id",
+            "folder_id",
+            "status",
+            text("created_at DESC"),
+            text("id DESC"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -175,6 +213,11 @@ class UploadSession(Base):
     __tablename__ = "upload_sessions"
     __table_args__ = (
         Index("ix_upload_active", "status", "expires_at"),
+        Index(
+            "ix_upload_sessions_folder_active",
+            "folder_id",
+            postgresql_where=text("status = 'active'"),
+        ),
         CheckConstraint(
             "status IN ('active', 'finished', 'cancelled', 'expired')",
             name="ck_upload_sessions_status",

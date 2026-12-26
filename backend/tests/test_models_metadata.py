@@ -130,6 +130,7 @@ def test_foreign_key_delete_rules() -> None:
     assert fk("notifications", "user_id").ondelete == "CASCADE"
     assert fk("plugin_versions", "plugin_id").ondelete == "CASCADE"
     assert fk("folders", "owner_id").ondelete == "RESTRICT"
+    assert fk("folders", "trash_batch_id").ondelete == "RESTRICT"
 
 
 def test_deferrable_active_version_fk() -> None:
@@ -157,6 +158,11 @@ def test_partial_and_unique_indexes() -> None:
         "ix_files_folder",
         "ix_files_trashed",
         "ix_files_trash_batch",
+        "ix_folders_trash_batch",
+        "ix_folders_owner_trashed",
+        "ix_folders_owner_parent_trashed",
+        "ix_upload_sessions_folder_active",
+        "ux_folders_active_name",
         "ix_jobs_lease",
         "ix_jobs_retry",
         "ix_jobs_dispatch",
@@ -178,17 +184,17 @@ def test_unique_constraints() -> None:
     assert metadata.tables["refresh_tokens"].c.token_hash.unique is True
 
 
-def test_folders_unique_nulls_not_distinct() -> None:
-    from sqlalchemy import UniqueConstraint
-
+def test_folders_active_unique_index_nulls_not_distinct() -> None:
     folders = metadata.tables["folders"]
-    constraint = next(
-        c
+    index = next(index for index in folders.indexes if index.name == "ux_folders_active_name")
+    assert tuple(c.name for c in index.columns) == ("owner_id", "parent_id", "name")
+    assert index.unique is True
+    assert index.dialect_options["postgresql"]["nulls_not_distinct"] is True
+    assert index.dialect_options["postgresql"]["where"] is not None
+    assert not any(
+        type(c).__name__ == "UniqueConstraint" and c.name == "uq_folders_owner_parent_name"
         for c in folders.constraints
-        if isinstance(c, UniqueConstraint) and c.name == "uq_folders_owner_parent_name"
     )
-    assert tuple(c.name for c in constraint.columns) == ("owner_id", "parent_id", "name")
-    assert constraint.dialect_options["postgresql"]["nulls_not_distinct"] is True
 
 
 def test_check_constraints_present() -> None:
@@ -211,6 +217,8 @@ def test_check_constraints_present() -> None:
     assert "ck_files_trash_batch_status" in checks
     assert "ck_trash_batches_root_type" in checks
     assert "ck_folders_name_length" in checks
+    assert "ck_folders_deleted_requires_trashed" in checks
+    assert "ck_folders_trashed_requires_batch" in checks
 
 
 def test_server_defaults() -> None:

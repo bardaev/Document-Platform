@@ -34,6 +34,7 @@ from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
 from app.core.secrets import SecretError, read_secret_file
 from app.core.telemetry import setup_telemetry, shutdown_telemetry
+from app.files.folders_router import build_folders_router
 from app.files.router import build_files_router
 from app.gateway.health import build_health_router
 from app.gateway.middleware import CorrelatedFastAPI
@@ -161,6 +162,7 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
     register_authorization_error_handlers(app)
     app.include_router(build_health_router(resolved))
     app.include_router(build_files_router())
+    app.include_router(build_folders_router())
     app.include_router(build_uploads_router())
     app.include_router(build_auth_router())
     app.include_router(build_users_router())

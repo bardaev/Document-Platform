@@ -124,10 +124,18 @@ def _folder(
     trashed_at: datetime | None = None,
 ) -> str:
     folder_id = str(uuid.uuid4())
+    trash_batch_id: str | None = None
+    if trashed_at is not None:
+        trash_batch_id = str(uuid.uuid4())
+        rw.execute(
+            "INSERT INTO trash_batches (id, owner_id, root_type, root_id, actor_id, created_at) "
+            "VALUES (%s, %s, 'folder', %s, NULL, %s)",
+            (trash_batch_id, owner_id, folder_id, trashed_at),
+        )
     rw.execute(
-        "INSERT INTO folders (id, owner_id, parent_id, name, trashed_at) "
-        "VALUES (%s, %s, %s, %s, %s)",
-        (folder_id, owner_id, parent_id, name, trashed_at),
+        "INSERT INTO folders (id, owner_id, parent_id, name, trashed_at, trash_batch_id) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (folder_id, owner_id, parent_id, name, trashed_at, trash_batch_id),
     )
     return folder_id
 

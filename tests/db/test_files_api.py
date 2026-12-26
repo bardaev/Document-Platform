@@ -187,17 +187,26 @@ def _file(
     if with_object:
         object_id, sha, size = _object(rw, sm, storage_root, raw)
     file_id = str(uuid.uuid4())
+    trash_batch_id: str | None = None
+    if status == "trashed":
+        trash_batch_id = str(uuid.uuid4())
+        rw.execute(
+            "INSERT INTO trash_batches (id, owner_id, root_type, root_id, actor_id, created_at) "
+            "VALUES (%s, %s, 'file', %s, NULL, COALESCE(%s, now()))",
+            (trash_batch_id, owner_id, file_id, trashed_at),
+        )
     rw.execute(
-        "INSERT INTO files (id, owner_id, folder_id, object_id, name, size, sha256, mime_type, "
-        "declared_ext, status, scan_status, scan_report, source, infected_at, "
+        "INSERT INTO files (id, owner_id, folder_id, object_id, trash_batch_id, name, size, "
+        "sha256, mime_type, declared_ext, status, scan_status, scan_report, source, infected_at, "
         "scan_history_verified, created_at, updated_at, trashed_at, deleted_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, %s, %s, %s::jsonb, 'upload', %s, "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, %s, %s, %s::jsonb, 'upload', %s, "
         "%s, COALESCE(%s, now()), COALESCE(%s, now()), %s, %s)",
         (
             file_id,
             owner_id,
             folder_id,
             object_id,
+            trash_batch_id,
             name,
             size,
             sha,

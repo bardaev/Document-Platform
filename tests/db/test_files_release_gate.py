@@ -171,7 +171,7 @@ def test_migration_0004_legacy_data_fail_closed_and_preserved(
 
         command.upgrade(ALEMBIC_CFG, "head")
 
-        assert rw.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004"
+        assert rw.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005"
         assert _snapshot_legacy(rw) == before
         rows = {
             str(row[0]): (row[1], row[2])

@@ -31,6 +31,7 @@ DOMAIN_TABLES = [
     "upload_sessions",
     "files",
     "folders",
+    "trash_batches",
     "objects",
     "refresh_tokens",
     "api_keys",

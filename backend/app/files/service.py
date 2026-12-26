@@ -15,16 +15,24 @@ import json
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
 from sqlalchemy import and_, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.audit import recorder
 from app.auth.service import Principal
+from app.events import outbox
 from app.files.models import File, Folder
-from app.files.schemas import FileListResponse, FileMetadata
+from app.files.schemas import FileListResponse, FileMetadata, FileUpdateRequest
+from app.storage import trash as trash_ops
+from app.storage.errors import InvalidPath, ObjectNotFound, StorageGone
+from app.storage.locking import lock_folder_tree
+from app.storage.objects import ObjectStore
+from app.storage.paths import sanitize_name
 from app.storage.service import StorageManager
 
 MAX_CURSOR_LEN = 512
@@ -614,3 +622,349 @@ def prepare_download(
         range_payload=range_payload,
         bytes_expected=end_exclusive - start,
     )
+
+
+def _load_owned_folder_columns(
+    session: Session, file_uuid: uuid.UUID, owner_id: uuid.UUID
+) -> tuple[uuid.UUID, uuid.UUID | None] | None:
+    row = session.execute(
+        select(File.id, File.folder_id).where(File.id == file_uuid, File.owner_id == owner_id)
+    ).one_or_none()
+    if row is None:
+        return None
+    return row[0], row[1]
+
+
+def _lock_owned_file(session: Session, file_uuid: uuid.UUID, owner_id: uuid.UUID) -> File:
+    file = session.execute(
+        select(File).where(File.id == file_uuid, File.owner_id == owner_id).with_for_update()
+    ).scalar_one_or_none()
+    if file is None:
+        raise FilesError(404, "not_found", "File not found")
+    return file
+
+
+def _lock_folders_ordered(session: Session, folder_ids: set[uuid.UUID]) -> dict[uuid.UUID, Folder]:
+    if not folder_ids:
+        return {}
+    rows = (
+        session.execute(
+            select(Folder)
+            .where(Folder.id.in_(sorted(folder_ids, key=str)))
+            .order_by(Folder.id)
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    return {folder.id: folder for folder in rows}
+
+
+def _is_active_folder(folder: Folder | None) -> bool:
+    return (
+        folder is not None
+        and folder.trashed_at is None
+        and getattr(folder, "deleted_at", None) is None
+    )
+
+
+def patch_owned_file(
+    session: Session,
+    principal: Principal,
+    file_id: str,
+    payload: FileUpdateRequest,
+    *,
+    request_id: uuid.UUID | None = None,
+    ip: str | None = None,
+    user_agent: str | None = None,
+) -> FileMetadata:
+    file_uuid = _parse_uuid(file_id, field="file_id")
+    name_provided = "name" in payload.model_fields_set
+    folder_provided = "folder_id" in payload.model_fields_set
+    if not name_provided and not folder_provided:
+        raise FilesError(400, "validation_error", "No fields to update", details={"field": "body"})
+    sanitized_name: str | None = None
+    if name_provided:
+        if payload.name is None:
+            raise FilesError(400, "validation_error", "Invalid name", details={"field": "name"})
+        try:
+            sanitized_name = sanitize_name(payload.name)
+        except InvalidPath:
+            raise FilesError(
+                400, "validation_error", "Invalid name", details={"field": "name"}
+            ) from None
+
+    lock_folder_tree(session, principal.user_id)
+    loaded = _load_owned_folder_columns(session, file_uuid, principal.user_id)
+    if loaded is None:
+        raise FilesError(404, "not_found", "File not found")
+    _file_id, source_folder_id = loaded
+    target_folder_id = payload.folder_id if folder_provided else source_folder_id
+    folder_ids = {
+        fid
+        for fid in (
+            source_folder_id,
+            target_folder_id if folder_provided else None,
+        )
+        if fid is not None
+    }
+    locked_folders = _lock_folders_ordered(session, folder_ids)
+    if folder_provided and target_folder_id is not None:
+        target_folder = locked_folders.get(target_folder_id)
+        if (
+            target_folder is None
+            or target_folder.owner_id != principal.user_id
+            or not _is_active_folder(target_folder)
+        ):
+            raise FilesError(404, "not_found", "Folder not found")
+
+    file = _lock_owned_file(session, file_uuid, principal.user_id)
+    if file.status == "deleted":
+        raise FilesError(410, "gone", "File is deleted")
+    if file.status != "ready":
+        raise FilesError(409, "conflict", "File is not in ready status")
+    if file.folder_id != source_folder_id:
+        raise FilesError(409, "conflict", "File folder changed concurrently")
+
+    target_name = sanitized_name if name_provided and sanitized_name is not None else file.name
+    rename_changed = name_provided and target_name != file.name
+    move_changed = folder_provided and target_folder_id != file.folder_id
+    if not rename_changed and not move_changed:
+        return file_metadata(file)
+
+    if trash_ops.ready_name_conflict(
+        session,
+        owner_id=file.owner_id,
+        folder_id=target_folder_id,
+        name=target_name,
+        exclude_file_id=file.id,
+    ):
+        raise FilesError(409, "name_conflict", "File name already exists in target folder")
+
+    now = datetime.now(UTC)
+    if rename_changed:
+        file.name = target_name
+    if move_changed:
+        file.folder_id = target_folder_id
+    file.updated_at = now
+    try:
+        session.flush()
+    except IntegrityError as exc:
+        if "ux_files_ready_name" in str(exc) or "ux_files_ready_name" in str(
+            getattr(exc, "orig", "")
+        ):
+            raise FilesError(
+                409, "name_conflict", "File name already exists in target folder"
+            ) from None
+        raise
+
+    if rename_changed:
+        outbox.emit(
+            session,
+            type="file.updated",
+            aggregate_type="file",
+            aggregate_id=file.id,
+            user_id=file.owner_id,
+            payload={"changed_fields": ["name"], "name": file.name},
+        )
+        recorder.record(
+            session,
+            actor_type="user",
+            actor_id=principal.user_id,
+            action="file.rename",
+            target_type="file",
+            target_id=file.id,
+            payload={"changed_fields": ["name"], "name": file.name},
+            request_id=request_id,
+            ip=ip,
+            user_agent=user_agent,
+        )
+    if move_changed:
+        folder_value = str(file.folder_id) if file.folder_id is not None else None
+        outbox.emit(
+            session,
+            type="file.moved",
+            aggregate_type="file",
+            aggregate_id=file.id,
+            user_id=file.owner_id,
+            payload={"changed_fields": ["folder_id"], "folder_id": folder_value},
+        )
+        recorder.record(
+            session,
+            actor_type="user",
+            actor_id=principal.user_id,
+            action="file.move",
+            target_type="file",
+            target_id=file.id,
+            payload={"changed_fields": ["folder_id"], "folder_id": folder_value},
+            request_id=request_id,
+            ip=ip,
+            user_agent=user_agent,
+        )
+    return file_metadata(file)
+
+
+def trash_owned_file(
+    session: Session,
+    principal: Principal,
+    file_id: str,
+    *,
+    request_id: uuid.UUID | None = None,
+    ip: str | None = None,
+    user_agent: str | None = None,
+) -> FileMetadata:
+    file_uuid = _parse_uuid(file_id, field="file_id")
+    lock_folder_tree(session, principal.user_id)
+    file = _lock_owned_file(session, file_uuid, principal.user_id)
+    if file.status == "deleted":
+        raise FilesError(410, "gone", "File is deleted")
+    if file.status == "trashed":
+        return file_metadata(file)
+    if file.status != "ready":
+        raise FilesError(409, "conflict", "File is not in ready status")
+    now = datetime.now(UTC)
+    trash_ops.apply_file_trashed(
+        session,
+        file,
+        actor_id=principal.user_id,
+        now=now,
+        request_id=request_id,
+        ip=ip,
+        user_agent=user_agent,
+    )
+    session.flush()
+    return file_metadata(file)
+
+
+def restore_block_reason(file: File) -> str | None:
+    if file.infected_at is not None:
+        return "ever_infected"
+    if file.scan_history_verified is not True:
+        return "legacy_unverified"
+    return None
+
+
+def validate_restore_parent(parent: Folder | None, *, owner_id: uuid.UUID | None = None) -> None:
+    if parent is None:
+        raise FilesError(410, "gone", "Parent folder is gone")
+    if owner_id is not None and parent.owner_id != owner_id:
+        raise FilesError(404, "not_found", "Parent folder not found")
+    if getattr(parent, "deleted_at", None) is not None:
+        raise FilesError(410, "gone", "Parent folder is gone")
+    if parent.trashed_at is not None:
+        raise FilesError(
+            409,
+            "conflict",
+            "Parent folder is trashed",
+            details={"reason": "parent_trashed"},
+        )
+
+
+def restore_owned_file(
+    session: Session,
+    principal: Principal,
+    file_id: str,
+    store: ObjectStore,
+    *,
+    request_id: uuid.UUID | None = None,
+    ip: str | None = None,
+    user_agent: str | None = None,
+) -> FileMetadata:
+    file_uuid = _parse_uuid(file_id, field="file_id")
+    lock_folder_tree(session, principal.user_id)
+    loaded = _load_owned_folder_columns(session, file_uuid, principal.user_id)
+    if loaded is None:
+        raise FilesError(404, "not_found", "File not found")
+    _file_id, folder_id = loaded
+    parent: Folder | None = None
+    if folder_id is not None:
+        parent = session.execute(
+            select(Folder).where(Folder.id == folder_id).with_for_update()
+        ).scalar_one_or_none()
+    file = _lock_owned_file(session, file_uuid, principal.user_id)
+    if file.status == "deleted":
+        raise FilesError(410, "gone", "File is deleted")
+    if file.status == "ready":
+        return file_metadata(file)
+    if file.status != "trashed":
+        raise FilesError(409, "conflict", "File is not in trash")
+    if file.folder_id != folder_id:
+        raise FilesError(409, "conflict", "File folder changed concurrently")
+
+    reason = restore_block_reason(file)
+    if reason is not None:
+        raise FilesError(
+            409,
+            "release_blocked",
+            "File is release-blocked",
+            details={"reason": reason},
+        )
+    if folder_id is not None:
+        validate_restore_parent(parent, owner_id=principal.user_id)
+    try:
+        trash_ops.require_restore_object(session, file, store)
+    except StorageGone:
+        raise FilesError(410, "gone", "File object is not available") from None
+    if trash_ops.ready_name_conflict(
+        session,
+        owner_id=file.owner_id,
+        folder_id=file.folder_id,
+        name=file.name,
+        exclude_file_id=file.id,
+    ):
+        raise FilesError(409, "name_conflict", "File name already exists in target folder")
+
+    now = datetime.now(UTC)
+    trash_ops.apply_file_restored(
+        session,
+        file,
+        actor_id=principal.user_id,
+        now=now,
+        request_id=request_id,
+        ip=ip,
+        user_agent=user_agent,
+    )
+    try:
+        session.flush()
+    except IntegrityError as exc:
+        if "ux_files_ready_name" in str(exc) or "ux_files_ready_name" in str(
+            getattr(exc, "orig", "")
+        ):
+            raise FilesError(
+                409, "name_conflict", "File name already exists in target folder"
+            ) from None
+        raise
+    return file_metadata(file)
+
+
+def purge_owned_file(
+    session: Session,
+    principal: Principal,
+    file_id: str,
+    *,
+    request_id: uuid.UUID | None = None,
+    ip: str | None = None,
+    user_agent: str | None = None,
+) -> None:
+    file_uuid = _parse_uuid(file_id, field="file_id")
+    lock_folder_tree(session, principal.user_id)
+    file = _lock_owned_file(session, file_uuid, principal.user_id)
+    if file.status == "deleted":
+        return
+    if file.status != "trashed":
+        raise FilesError(409, "conflict", "File is not in trash")
+    now = datetime.now(UTC)
+    try:
+        trash_ops.apply_file_purged(
+            session,
+            file,
+            actor_id=principal.user_id,
+            basis="explicit",
+            now=now,
+            request_id=request_id,
+            ip=ip,
+            user_agent=user_agent,
+        )
+    except ObjectNotFound:
+        raise FilesError(410, "gone", "File object is not available") from None
+    session.flush()

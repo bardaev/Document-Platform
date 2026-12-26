@@ -128,7 +128,17 @@ def test_ready_file_name_partial_unique_including_root(
     rw.execute(base, (user_id, "doc.pdf", sha, "ready"))
     with pytest.raises(errors.UniqueViolation):
         rw.execute(base, (user_id, "doc.pdf", sha, "ready"))
-    rw.execute(base, (user_id, "doc.pdf", sha, "trashed"))
+    batch = rw.execute(
+        "INSERT INTO trash_batches (owner_id, root_type, root_id) "
+        "VALUES (%s, 'file', gen_random_uuid()) RETURNING id",
+        (user_id,),
+    ).fetchone()[0]
+    rw.execute(
+        "INSERT INTO files (owner_id, folder_id, object_id, name, size, sha256, mime_type, "
+        "status, trash_batch_id) VALUES (%s, NULL, '44444444-4444-4444-4444-444444444444', "
+        "%s, 1, %s, 'application/pdf', 'trashed', %s)",
+        (user_id, "doc.pdf", sha, str(batch)),
+    )
     rw.execute(base, (user_id, "doc.pdf", sha, "staged"))
 
 

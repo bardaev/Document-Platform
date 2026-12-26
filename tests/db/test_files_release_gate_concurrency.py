@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,8 @@ import psycopg
 import pytest
 
 from app.files.models import File
-from app.storage.errors import ScanBlocked
+from app.storage.errors import ScanBlocked, StorageConflict
+from app.storage.locking import NS_FOLDER_TREE
 from app.storage.scan.clamav import ClamavResult
 from app.storage.service import StorageManager
 
@@ -127,7 +129,7 @@ def test_infected_verdict_committed_while_recovery_waits_for_file_lock(
     assert q.quarantine_path.is_file()
 
 
-def test_recovery_wins_file_lock_first_then_infected_rescan_blocks_release(
+def test_recovery_wins_file_lock_first_then_waiting_rescan_gets_conflict(
     sm: object,
     storage_root: Path,
     rw: psycopg.Connection,
@@ -135,7 +137,7 @@ def test_recovery_wins_file_lock_first_then_infected_rescan_blocks_release(
     clamav_mode: object,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B: recovery locks File first; infected rescan waits, commits later; no re-release."""
+    """B: recovery locks File first and readies it; waiting rescan sees ready -> 409-conflict."""
     update_mode = clamav_mode  # type: ignore[assignment]
     manager = StorageManager(storage_root, sm.session_factory)  # type: ignore[attr-defined]
     q = _insert_quarantined(
@@ -164,13 +166,15 @@ def test_recovery_wins_file_lock_first_then_infected_rescan_blocks_release(
         manager.session_factory,
         clamav_scanner=_InfectedScanner(),
     )
+    events_before = rw.execute("SELECT count(*) FROM events").fetchone()[0]
+    audit_before = rw.execute("SELECT count(*) FROM audit_log").fetchone()[0]
 
     recovery_thread, recovery_results, recovery_errors = _run(
         lambda: _complete(manager, uuid.UUID(q.file_id))
     )
     assert recovery_holds_locks.wait(timeout=30), "recovery never reached seal under locks"
 
-    scan_thread, _scan_results, scan_errors = _run(
+    scan_thread, scan_results, scan_errors = _run(
         lambda: _rescan(infected_manager, uuid.UUID(q.file_id))
     )
     _wait_for_advisory_waiter(rw)
@@ -179,35 +183,114 @@ def test_recovery_wins_file_lock_first_then_infected_rescan_blocks_release(
     scan_thread.join(timeout=30)
     assert not recovery_thread.is_alive() and not scan_thread.is_alive()
     assert not recovery_errors, recovery_errors
-    assert not scan_errors, scan_errors
     assert not recovery_results["value"].quarantined
+    assert "value" not in scan_results
+    assert len(scan_errors) == 1 and isinstance(scan_errors[0], StorageConflict)
 
     after_recovery = _state(rw, q.file_id)
     assert after_recovery[0] == "ready"
     assert after_recovery[1] is not None
+    assert after_recovery[2] == "skipped"
+    assert after_recovery[3] is None
+    assert after_recovery[4] is True
     assert _object_ref_count(rw, q.sha) == 1
     assert _ready_events(rw, q.file_id) == 1
-    assert after_recovery[3] is not None
-    assert after_recovery[2] == "infected"
-    object_id = after_recovery[1]
-    infected_at = after_recovery[3]
+    assert rw.execute("SELECT count(*) FROM events").fetchone()[0] == events_before + 1
+    assert rw.execute("SELECT count(*) FROM audit_log").fetchone()[0] == audit_before
+    scan_report = rw.execute(
+        "SELECT scan_report FROM files WHERE id = %s", (q.file_id,)
+    ).fetchone()[0]
+    assert scan_report == q.report.model_dump()
 
-    # Subsequent recovery/complete/direct attach must all refuse the infected file
-    # and must not add ref_count/object_id/file.ready again.
-    with manager.session_factory() as session, pytest.raises(ScanBlocked):
-        manager.recover_pending_promote(session, uuid.UUID(q.file_id))
-    with manager.session_factory() as session, pytest.raises(ScanBlocked):
-        manager.complete_promote(session, uuid.UUID(q.file_id))
-    with manager.session_factory() as session, pytest.raises(ScanBlocked):
-        file = session.get(File, uuid.UUID(q.file_id))
-        assert file is not None
-        manager._attach_object(session, file, q.sha, q.size, q.report)
-
+    # Re-running conflict does not mutate or re-release the ready file.
+    with manager.session_factory() as session, pytest.raises(StorageConflict):
+        manager.rescan(session, uuid.UUID(q.file_id))
     final = _state(rw, q.file_id)
-    assert final[0] == "ready" and final[1] == object_id
-    assert final[2] == "infected" and final[3] == infected_at and final[4] is True
+    assert final[0] == "ready" and final[1] == after_recovery[1]
+    assert final[2] == "skipped" and final[3] is None and final[4] is True
     assert _object_ref_count(rw, q.sha) == 1
     assert _ready_events(rw, q.file_id) == 1
+
+
+@pytest.mark.parametrize("target_status", ["trashed", "deleted"])
+def test_rescan_conflict_if_status_changed_while_waiting_for_file_lock(
+    sm: object,
+    storage_root: Path,
+    rw: psycopg.Connection,
+    user_id: str,
+    clamav_mode: object,
+    target_status: str,
+) -> None:
+    """D: status changes to trashed/deleted before finalization -> conflict, no mutation."""
+    update_mode = clamav_mode  # type: ignore[assignment]
+    update_mode("off")  # type: ignore[operator]
+    manager = StorageManager(storage_root, sm.session_factory)  # type: ignore[attr-defined]
+    infected_at = datetime(2026, 2, 3, 4, 5, 6, tzinfo=UTC)
+    q = _insert_quarantined(
+        manager,
+        rw,
+        user_id,
+        f"race-status-{target_status}.png",
+        scan_history_verified=False,
+        infected_at=infected_at,
+        saved_report=True,
+        existing_object=True,
+    )
+    before = _state(rw, q.file_id)
+    assert before[0] == "quarantined" and before[1] is None
+    assert before[2] == "skipped" and before[3] == infected_at and before[4] is False
+    events_before = rw.execute("SELECT count(*) FROM events").fetchone()[0]
+    audit_before = rw.execute("SELECT count(*) FROM audit_log").fetchone()[0]
+
+    blocker = connect("app_rw", autocommit=False)
+    try:
+        if target_status == "trashed":
+            blocker.execute(
+                "UPDATE files SET status = 'trashed', trashed_at = now() WHERE id = %s",
+                (q.file_id,),
+            )
+        else:
+            blocker.execute(
+                "UPDATE files SET status = 'deleted', deleted_at = now() WHERE id = %s",
+                (q.file_id,),
+            )
+        scan_thread, scan_results, scan_errors = _run(
+            lambda: _rescan(manager, uuid.UUID(q.file_id))
+        )
+        _wait_for_file_row_lock_waiter(rw)
+        blocker.commit()
+        scan_thread.join(timeout=30)
+        assert not scan_thread.is_alive()
+    finally:
+        blocker.close()
+
+    assert "value" not in scan_results
+    assert len(scan_errors) == 1 and isinstance(scan_errors[0], StorageConflict)
+    after = _state(rw, q.file_id)
+    assert after[0] == target_status and after[1] is None
+    assert after[2] == "skipped" and after[3] == infected_at and after[4] is False
+    assert (
+        rw.execute("SELECT scan_report FROM files WHERE id = %s", (q.file_id,)).fetchone()[0]
+        == q.report.model_dump()
+    )
+    assert _object_ref_count(rw, q.sha) == 1
+    assert _ready_events(rw, q.file_id) == 0
+    assert rw.execute("SELECT count(*) FROM events").fetchone()[0] == events_before
+    assert rw.execute("SELECT count(*) FROM audit_log").fetchone()[0] == audit_before
+    assert q.quarantine_path.is_file()
+
+    # Transaction and both locks (File row + F advisory) were released by rollback.
+    check_conn = connect("app_rw", autocommit=False)
+    try:
+        check_conn.execute("SELECT id FROM files WHERE id = %s FOR UPDATE NOWAIT", (q.file_id,))
+        got_f = check_conn.execute(
+            "SELECT pg_try_advisory_xact_lock(CAST(%s AS integer), hashtext(%s))",
+            (NS_FOLDER_TREE, user_id),
+        ).fetchone()[0]
+        assert got_f is True
+    finally:
+        check_conn.rollback()
+        check_conn.close()
 
 
 def test_legacy_unverified_concurrent_clean_rescan_cannot_flip_marker_or_ready(

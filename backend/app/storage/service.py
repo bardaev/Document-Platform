@@ -355,6 +355,9 @@ class StorageManager:
         file = session.get(File, file_id)
         if file is None:
             raise ObjectNotFound(f"file row missing: {file_id}")
+        if file.status != "quarantined":
+            session.rollback()
+            raise StorageConflict("rescan requires quarantined file")
         sha = file.sha256
         declared_ext = file.declared_ext
         quarantine_path = self.store.quarantine_path(sha)
@@ -362,6 +365,11 @@ class StorageManager:
             raise ObjectNotFound("quarantine file missing")
         report = self._scan(quarantine_path, declared_ext, session)
         file = self._lock_file_for_finalize(session, file_id)
+        # Re-check under the File FOR UPDATE lock: status may have changed
+        # while the scan was running outside any transaction/locks.
+        if file.status != "quarantined":
+            session.rollback()
+            raise StorageConflict("rescan requires quarantined file")
         self._record_scan_report(session, file, report)
         session.commit()
         return report

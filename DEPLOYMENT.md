@@ -236,7 +236,7 @@ TLS-режимы (SECURITY.md §3, D-031): **public — целевой** (дом
 |--------|------------|-----------|
 | POSTGRES_PASSWORD (`pg_password`) | суперпользователь postgres (только bootstrap/обслуживание) | `openssl rand -base64 32` |
 | `app_rw_password` | runtime-роль приложения (без DDL, audit append-only) — этап 2 | `openssl rand -base64 32` |
-| `app_migrator_password` | роль Alembic/DDL — этап 2 | `openssl rand -base64 32` |
+| `app_migrator_password` | роль Alembic/DDL+DML (владелец) — только migration job/оператор; не монтировать в runtime-сервисы (см. §12 prerequisite) | `openssl rand -base64 32` |
 | `app_ro_password` | чтение для мониторинга/диагностики — этап 2 | `openssl rand -base64 32` |
 | `backup_password` | pg_dump + чтение WAL — этап 2 | `openssl rand -base64 32` |
 | REDIS_PASSWORD | Redis requirepass | аналогично: `openssl rand -base64 32` |
@@ -267,6 +267,8 @@ TLS-режимы (SECURITY.md §3, D-031): **public — целевой** (дом
 
 Restart policy: `unless-stopped`; healthcheck-зависимости через `depends_on.condition`. Порядок остановки обратный (caddy → workers drain → api → scheduler → tusd → clamav → redis → postgres).
 
+**Особый порядок для migration 0004/0005 File Manager (D-048/D-049-O3):** обычный порядок §6 и rolling-обновление здесь неприменимы. Применять только stop-the-world процедуру `docs/architecture/STAGE_5_4_FILE_MANAGER_ARCHITECTURE.md` §19.3 и `UPDATE_MANAGEMENT.md` §4.1: maintenance + ingress + **принудительный DB ACL write fence** (`REVOKE INSERT/UPDATE/DELETE/TRUNCATE` и column-level DML у `app_rw`, sequence write; `default_transaction_read_only=on` — только дополнительный предохранитель, не fence; проверка `has_*`=false/ownership/членства) → остановка всех старых API-инстансов/tusd/hooks/workers/scanner/scheduler/recovery/preview → quiescence → migration под `LOCK TABLE files, folders IN ACCESS EXCLUSIVE`, повторным ACL-revoke после DDL/грантов включая `trash_batches`, и инвариантом `scan_history_verified=true = 0` → rollout новой версии в paused/readiness-only с `app_rw` SELECT-only (readiness без DML) → readiness всех API/Worker/hooks/scanner → точное восстановление ACL из снимка → возобновление. Partial rollout/ошибка/лишний грант → fence/ACL не снимается; `DEFAULT true` не считается доказательством; старые writer'ы никогда не возобновляются; rollback после commit — только по `UPDATE_MANAGEMENT §6.1`, старая версия с write/обслуживанием не запускается. **Runtime-изоляция:** все runtime-сервисы (API, tusd/hooks, workers, scheduler, scanner, recovery, preview, cleanup, Event Relay) не должны иметь `DP_DB_MIGRATOR_USER`/`DP_DB_MIGRATOR_PASSWORD_FILE`/секрет `app_migrator_password` и не могут подключаться как `app_migrator`; текущий `deploy/compose/compose.yml` (api) содержит такие env/secret — это обязательный preflight-дефект: удалить из runtime и ротировать пароль `app_migrator` до fence, иначе ACL-fence обходится second role; acceptance architecture §21.6.
+
 ## 7. Логирование
 
 - Приложение: JSON-логи (request_id/job_id) → stdout + `/srv/document-platform/logs/<service>.log`; ротация 50 MB × 5 (встроенная или logrotate).
@@ -277,7 +279,7 @@ Restart policy: `unless-stopped`; healthcheck-зависимости через 
 
 ## 8. Операционные процедуры
 
-- **Перезапуск сервиса**: `docker compose restart <svc>`; worker — drain (перестать принимать, дождаться текущих) через maintenance-режим при обновлении.
+- **Перезапуск сервиса**: `docker compose restart <svc>`; worker — drain (перестать принимать, дождаться текущих) через maintenance-режим при обновлении. Для migration 0004/0005: maintenance-режим + ingress + принудительный DB ACL write fence (REVOKE DML/column/sequence у `app_rw`, проверка ownership/членства; `default_transaction_read_only` не fence) + остановка всех старых API/tusd/hooks/workers/scanner/recovery/preview обязательны (§6/UPDATE_MANAGEMENT §4.1); runtime не имеет migrator-секрета; rollback — UPDATE_MANAGEMENT §6.1.
 - **Ротация JWT (D-045)** — штатная процедура через Compose secrets (без ручных правок контейнеров; оба файла смонтированы в api: `deploy/secrets/jwt_secret` → `/run/secrets/jwt_secret` и `deploy/secrets/jwt_secret_previous` → `/run/secrets/jwt_secret_previous`; пустой placeholder `jwt_secret_previous` создаёт `make secrets-init`, пока `DP_JWT_PREVIOUS_KID` пуст — файл игнорируется):
   1. Скопировать старый ключ в previous: `cat deploy/secrets/jwt_secret > deploy/secrets/jwt_secret_previous`.
   2. Сгенерировать новый текущий ключ: `openssl rand -base64 48 > deploy/secrets/jwt_secret`.
@@ -386,7 +388,7 @@ make test-infra                   # реальные infra-тесты (Docker)
 | Argon2id (D-007) | `backend/app/core/passwords.py` (m=65536, t=3, p=4) |
 | Проверка каталогов | `backend/app/core/storage_check.py` (наличие/доступность; без изменений ФС) |
 | readyz | реальные PostgreSQL (SELECT 1) + filesystem-проверки; redis/clamd — честно pending |
-| Compose | api: DP_DB_* + секреты app_rw/app_migrator; postgres: секреты 4 ролей; test-profile: отдельная БД `document_platform_test`, mount `tests/db`, все 4 роли для role-тестов; PostgreSQL по-прежнему без опубликованного порта, internal-сеть |
+| Compose | api: DP_DB_* + секреты app_rw/app_migrator; postgres: секреты 4 ролей; test-profile: отдельная БД `document_platform_test`, mount `tests/db`, все 4 роли для role-тестов; PostgreSQL по-прежнему без опубликованного порта, internal-сеть. **Stage 5.4 prerequisite (не исправлено в docs-коммите):** runtime api не должен получать `DP_DB_MIGRATOR_USER`/`DP_DB_MIGRATOR_PASSWORD_FILE`/secret `app_migrator_password` — удалить из runtime и ротировать пароль до stop-the-world migration 0004/0005, иначе DB ACL write fence для `app_rw` обходится через `app_migrator`; только migration job/оператор имеет migrator-доступ |
 | Секреты | `secrets-init.sh`/`check-env.sh` расширены 4 файлами `*_password`; `.env.example` — DB-параметры |
 | Makefile/CI | `db-roles`, `migrate`, `db-current`, `db-heads`, `seed-settings`, `bootstrap-admin`, `check-storage`, `test-db`; CI job `database` (реальный PG17) |
 

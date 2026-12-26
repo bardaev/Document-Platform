@@ -195,6 +195,7 @@ pytest (unit/integration), Vitest + Testing Library (frontend unit), Playwright 
 |----------|------------|
 | PROJECT.md | Цели, принципы, стек, инварианты, константы (этот файл) |
 | ARCHITECTURE.md | Модули, процессы, потоки данных, диаграммы |
+| docs/architecture/STAGE_5_4_FILE_MANAGER_ARCHITECTURE.md | Stage 5.4 File Manager: полная архитектурная спецификация (D-048) |
 | DATABASE.md | Схема PostgreSQL, индексы, миграции, retention |
 | API_SPECIFICATION.md | REST/WS/SSE/tus контракт |
 | PLUGIN_SDK.md | SDK плагинов, манифест, lifecycle, изоляция |

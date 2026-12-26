@@ -710,6 +710,9 @@ Xact advisory:     F(folder-tree), Q(quota), H(SHA); session U/V/P
 ## 19. Требования к миграциям
 
 ### 19.1. Migration `0004_files_trash_batches_soft_delete_and_cycle_guard`
+
+> **Фактическое разбиение Stage 5.4.0.1:** migration `0004_files_release_gate` реализует только release-gate поля `files.infected_at`/`files.scan_history_verified` и их fail-closed backfill (включая `LOCK TABLE files, folders IN ACCESS EXCLUSIVE MODE`, backfill и внутритранзакционную проверку неизменности числа `files` и `scan_history_verified=true = 0`). Остальные пункты ниже (`trash_batches`, `folders/files.trash_batch_id/deleted_at`, CHECK/partial unique, индексы, trigger) в `0004` не входят и требуют отдельной последующей согласованной миграции; полный план ниже остаётся проектным контрактом для неё.
+
 - **Порядок upgrade:**
   0. **в начале той же транзакции:** `LOCK TABLE files, folders IN ACCESS EXCLUSIVE MODE` (сериализует DDL+backfill и блокирует конкурентные INSERT/UPDATE/DELETE до commit; обязательно сочетать с §19.3 write fence до и после commit — один table lock не защищает от старого writer, который вставит строку после commit);
   1. `CREATE TABLE trash_batches` (+ grants/index);

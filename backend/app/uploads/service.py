@@ -33,6 +33,7 @@ from app.core.request_context import get_request_id
 from app.core.settings_repo import get_setting
 from app.files.models import File, Folder, UploadSession
 from app.storage.errors import StorageError
+from app.storage.locking import lock_folder_tree
 from app.storage.paths import sanitize_name
 from app.storage.service import StorageManager
 from app.storage.upload_lock import upload_lock
@@ -268,6 +269,13 @@ class UploadService:
     def _finish_locked(
         self, session: Session, upload_id: uuid.UUID, req: TusHookRequest
     ) -> TusHookResponse:
+        # F (per-owner folder-tree advisory) must precede the session row lock;
+        # owner is immutable and read plainly before locking (architecture §9).
+        owner_id = session.execute(
+            select(UploadSession.user_id).where(UploadSession.id == upload_id)
+        ).scalar_one_or_none()
+        if owner_id is not None:
+            lock_folder_tree(session, owner_id)
         us = session.execute(
             select(UploadSession).where(UploadSession.id == upload_id).with_for_update()
         ).scalar_one_or_none()

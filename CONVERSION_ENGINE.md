@@ -54,11 +54,11 @@
 
 Стадии (прогресс маппится на `job.progress`, событие `job.progress` ≤1/с):
 
-1. **prepare** (validating): lease, admission re-check, workdir, hardlink/копия входа, проверка SHA256 входа.
+1. **prepare** (validating): lease; **processing gate D-049-O3 (`TASK_QUEUE.md` §3.1):** Gate 1 в tx `validating→processing` под `F` xact + `File FOR SHARE` перечитывает все `job_inputs` и проверяет `processing_allowed = (status='ready' AND infected_at IS NULL AND scan_history_verified=true)` + owner/object_id/object row/sha/размер/формат/admission; Gate 2 непосредственно перед открытием/чтением/материализацией входа снова берёт locks, проверяет `job.status`/`lease_token`/`processing_allowed`/object_id/sha и открывает объект только через guarded Storage Manager API (`open_job_input`; прямой доступ к `objects`/`quarantine` из Worker/плагина запрещён); только после успеха workdir + hardlink/копия входа, проверка SHA256. При отказе: `failed release_blocked` (`retryable=false`), содержимое не читается, outputs нет; blocked/legacy вход не обрабатывается.
 2. **convert** (processing): sandbox subprocess по шагам плана; промежуточные файлы — в workdir; проверка флага отмены между шагами и в heartbeat.
 3. **postprocess**: профильные операции (linearize/optimize/PDF/A), именование результатов.
 4. **qa**: QA-конвейер → QualityReport; verdict=fail → задача failed (`quality_failed`).
-5. **promote**: outputs → объекты + files + job_outputs + финальный статус + outbox (одна транзакция).
+5. **promote**: **Gate 3 под `F` xact + `File FOR SHARE`/row locks:** перечитать `job_inputs`, `job.status`/`lease_token` и все входы; если любой стал `processing_allowed=false`/object_id/sha изменился — публикация отменяется/rollback, outputs/files/`job_outputs`/ref_count не создаются, workdir очищается, job → `failed release_blocked`; иначе outputs → объекты + files + job_outputs + финальный статус + outbox (одна транзакция).
 6. **cleanup**: workdir удаляется всегда (успех/ошибка/отмена).
 
 Sandbox (детали PLUGIN_SDK.md §6, RESOURCE_MANAGEMENT.md §6): отдельный процесс, fs-jail workdir, без сети (исключение: ONLYOFFICE-адаптер через внутреннюю сеть), rlimits (AS, CPU, NPROC, FSIZE), таймауты soft/hard, kill процесс-группы, отдельный uid при возможности.

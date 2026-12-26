@@ -102,17 +102,17 @@ graph TD
 
 ### 4.4 Storage Manager
 
-- **Ответственность:** контент-адресуемое хранилище объектов (SHA256), дедупликация и ref_count, потоковая запись/чтение, promotion staging → objects, HTTP Range-стриминг, work-каталоги задач, quarantine/trash на уровне FS, GC, очистка временных данных, потоковое хеширование.
-- **Интерфейсы:** `store_stream(stream, expected_sha256?) -> object`, `get_object`, `open_range(object, start, end)`, `promote(staging_path) -> object`, `incref/decref`, `allocate_workdir(job_id)`, `cleanup_workdir`, `gc`, `verify_object`.
+- **Ответственность:** контент-адресуемое хранилище объектов (SHA256), дедупликация и ref_count, потоковая запись/чтение, promotion staging → objects, HTTP Range-стриминг, work-каталоги задач, quarantine/trash на уровне FS, GC, очистка временных данных, потоковое хеширование; **guarded выдача входов задания (`open_job_input`) с проверкой processing gate под locks; Worker/плагин не открывает objects/quarantine напрямую.**
+- **Интерфейсы:** `store_stream(stream, expected_sha256?) -> object`, `get_object`, `open_range(object, start, end)`, `open_job_input(job_id, file_id, lease_token)` (Gate 2: `processing_allowed`, object/sha, locks), `promote(staging_path) -> object`, `incref/decref`, `allocate_workdir(job_id)`, `cleanup_workdir`, `gc`, `verify_object`.
 - **Зависимости:** файловая система `/srv/document-platform/`, PostgreSQL (objects), Event Manager.
 - **Инвариант:** объекты неизменяемы; путь объекта детерминирован `objects/<sha[0:2]>/<sha[2:4]>/<sha>`; никаких файлов в БД; никаких целых файлов в RAM.
 
 ### 4.5 Job Manager
 
-- **Ответственность:** создание задач (single/batch) с Idempotency-Key, state machine статусов, приоритеты, отмена, повторы, leases/heartbeat, parent/child агрегация, привязка входов/выходов, Quality Report на задаче.
+- **Ответственность:** создание задач (single/batch) с Idempotency-Key, state machine статусов, приоритеты, отмена, повторы, leases/heartbeat, parent/child агрегация, привязка входов/выходов, Quality Report на задаче; **processing gate D-049-O3:** `processing_allowed = (status='ready' AND infected_at IS NULL AND scan_history_verified=true)` при создании `POST /jobs`/`POST /batches`/`job_inputs` (атомарно под `F` xact + `File FOR SHARE`; blocked → 409 `release_blocked` и полный rollback), Worker Gate 1/2/3, ручном retry (409 `release_blocked`), автоматическом retry/recovery/redelivery и для существующих queued-заданий после миграции; blocked → `failed release_blocked` (`retryable=false`) без чтения/outputs.
 - **Интерфейсы:** `create_job`, `create_batch`, `get_job`, `list_jobs`, `cancel`, `retry`, `acquire_lease`, `heartbeat`, `transition(status)`, `attach_result`, `dispatch` (через Outbox).
 - **Зависимости:** PostgreSQL (jobs, job_attempts, job_inputs/outputs), Outbox/Event Manager (одна транзакция!), Conversion Router (выбор маршрута при создании), Admission Controller (проверка при создании), Resource Scheduler.
-- **Инвариант:** задача + outbox-событие `job.dispatch` — одна транзакция; прямые вызовы `.delay()` внутри транзакции запрещены.
+- **Инвариант:** задача + `job_inputs` + outbox-событие `job.dispatch` — одна транзакция после проверки всех входов; прямые вызовы `.delay()` внутри транзакции запрещены; **blocked/legacy `ready` вход не читается Worker'ом и не даёт outputs/files/ref_count; Gate 2 перед чтением и Gate 3 перед promote обязательны; `infected_at`/`scan_history_verified` не сбрасываются.**
 
 ### 4.6 Conversion Router
 

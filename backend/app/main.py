@@ -34,6 +34,7 @@ from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
 from app.core.secrets import SecretError, read_secret_file
 from app.core.telemetry import setup_telemetry, shutdown_telemetry
+from app.files.router import build_files_router
 from app.gateway.health import build_health_router
 from app.gateway.middleware import CorrelatedFastAPI
 from app.storage.scan.clamav import ClamdInstreamClient, ClamdUnavailable
@@ -70,6 +71,7 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
             logger.warning("sync database engine not created: %s", exc)
         factory = sync_session_factory(sync_engine) if sync_engine is not None else None
         app.state.sync_session_factory = factory
+        app.state.storage_manager = None
         app.state.upload_service = None
         if factory is not None:
             scanner = (
@@ -78,6 +80,7 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
                 else ClamdUnavailable()
             )
             storage = StorageManager(resolved.storage_root, factory, clamav_scanner=scanner)
+            app.state.storage_manager = storage
             app.state.upload_service = UploadService(storage, max_size=resolved.upload_max_size)
         app.state.jwt_keyring = None
         try:
@@ -120,6 +123,12 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
                 await redis_client.aclose()
             except Exception:  # noqa: BLE001 — shutdown best effort
                 logger.warning("redis client close failed")
+        sync_redis_client = getattr(app.state, "sync_redis_client", None)
+        if sync_redis_client is not None:
+            try:
+                sync_redis_client.close()
+            except Exception:  # noqa: BLE001 — shutdown best effort
+                logger.warning("sync redis client close failed")
         if engine is not None:
             await engine.dispose()
         if sync_engine is not None:
@@ -138,7 +147,11 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
     app.state.telemetry_provider = None
     app.state.db_engine = None
     app.state.sync_session_factory = None
+    app.state.storage_manager = None
     app.state.upload_service = None
+    app.state.download_limiter = None
+    app.state.download_limiter_checked = False
+    app.state.sync_redis_client = None
     app.state.jwt_keyring = None
     app.state.internal_hook_token = None
     app.state.ws_ticket_store = None
@@ -147,6 +160,7 @@ def create_app(settings: Settings | None = None) -> CorrelatedFastAPI:
     register_error_handlers(app)
     register_authorization_error_handlers(app)
     app.include_router(build_health_router(resolved))
+    app.include_router(build_files_router())
     app.include_router(build_uploads_router())
     app.include_router(build_auth_router())
     app.include_router(build_users_router())

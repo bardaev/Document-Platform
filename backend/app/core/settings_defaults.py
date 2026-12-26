@@ -128,6 +128,8 @@ def default_settings() -> dict[str, Any]:
         # Offsite backup (D-041): mandatory; repository address is a deployment
         # parameter (stage 22), never a secret value here.
         "backup.offsite.required": True,
+        # Stage 5.4.1 download concurrency (SECURITY §9 / architecture §11.4).
+        "rate_limit.download_concurrent": 4,
         "backup.offsite.repository": None,
     }
     for family, caps in _PER_JOB.items():

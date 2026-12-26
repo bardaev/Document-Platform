@@ -29,6 +29,11 @@ PARTIAL_INDEXES = {
     "ix_files_folder",
     "ix_files_trashed",
     "ix_files_trash_batch",
+    "ix_folders_trash_batch",
+    "ix_folders_owner_trashed",
+    "ix_folders_owner_parent_trashed",
+    "ix_upload_sessions_folder_active",
+    "ux_folders_active_name",
     "ux_files_ready_name",
     "ix_jobs_lease",
     "ix_jobs_retry",
@@ -44,10 +49,11 @@ PARTIAL_INDEXES = {
 def test_single_head() -> None:
     script = ScriptDirectory.from_config(ALEMBIC_CFG)
     heads = script.get_heads()
-    assert heads == ["0005"]
+    assert heads == ["0006"]
     revisions = list(script.walk_revisions())
-    assert len(revisions) == 5  # 0001 -> 0002 -> 0003 -> 0004 -> 0005
+    assert len(revisions) == 6  # 0001 -> ... -> 0005 -> 0006
     by_rev = {rev.revision: rev for rev in revisions}
+    assert by_rev["0006"].down_revision == "0005"
     assert by_rev["0005"].down_revision == "0004"
     assert by_rev["0004"].down_revision == "0003"
     assert by_rev["0003"].down_revision == "0002"
@@ -58,7 +64,7 @@ def test_single_head() -> None:
 def test_current_revision_in_db(migrator: psycopg.Connection) -> None:
     row = migrator.execute("SELECT version_num FROM alembic_version").fetchone()
     assert row is not None
-    assert row[0] == "0005"
+    assert row[0] == "0006"
 
 
 def test_all_tables_and_enums_created(migrator: psycopg.Connection) -> None:
@@ -96,16 +102,20 @@ def test_partial_and_unique_indexes_in_db(migrator: psycopg.Connection) -> None:
     assert nulls is not None and nulls[0] is True
 
 
-def test_folders_unique_constraint_nulls_not_distinct_in_db(
+def test_folders_active_unique_index_nulls_not_distinct_in_db(
     migrator: psycopg.Connection,
 ) -> None:
-    # NULLS NOT DISTINCT is an index property (pg_index), linked via conindid.
     row = migrator.execute(
-        "SELECT i.indnullsnotdistinct FROM pg_constraint c "
-        "JOIN pg_index i ON i.indexrelid = c.conindid "
-        "WHERE c.conname = 'uq_folders_owner_parent_name'"
+        "SELECT i.indnullsnotdistinct, pg_get_indexdef(i.indexrelid) "
+        "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+        "WHERE c.relname = 'ux_folders_active_name'"
     ).fetchone()
     assert row is not None and row[0] is True
+    assert "WHERE" in row[1] and "trashed_at IS NULL" in row[1] and "deleted_at IS NULL" in row[1]
+    old = migrator.execute(
+        "SELECT 1 FROM pg_constraint WHERE conname = 'uq_folders_owner_parent_name'"
+    ).fetchone()
+    assert old is None
 
 
 def test_events_column_privileges_in_db(migrator: psycopg.Connection) -> None:
@@ -156,7 +166,7 @@ def test_cyclic_and_deferrable_fks_in_db(migrator: psycopg.Connection) -> None:
 def test_repeated_upgrade_is_noop(rw: psycopg.Connection) -> None:
     command.upgrade(ALEMBIC_CFG, "head")
     row = rw.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert row is not None and row[0] == "0005"
+    assert row is not None and row[0] == "0006"
 
 
 def test_upgrade_preserves_existing_data(rw: psycopg.Connection) -> None:

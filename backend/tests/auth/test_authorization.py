@@ -166,6 +166,10 @@ def test_every_api_route_is_explicitly_classified() -> None:
         ("/api/v1/files/{file_id}/trash", "POST"),
         ("/api/v1/files/{file_id}/restore", "POST"),
         ("/api/v1/files/{file_id}/download", "GET"),
+        ("/api/v1/folders", "GET"),
+        ("/api/v1/folders", "POST"),
+        ("/api/v1/folders/{folder_id}", "GET"),
+        ("/api/v1/folders/{folder_id}", "PATCH"),
     }
     actual: set[tuple[str, str]] = set()
     for path, operations in schema["paths"].items():

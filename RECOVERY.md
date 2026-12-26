@@ -23,23 +23,41 @@
 | Повреждение объекта (SHA256 mismatch) | integrity_audit | файл недоступен достоверно | alert; file-level restore из бэкапа; scan_status=error | авто-детект + ручной restore |
 | Потеря/дубль события | seq gap у клиента; published_at NULL | UI временно не обновлён | catch-up REST; relay повторяет unpublished; дедуп по id | авто |
 | Crash/побег плагина | exit codes, sandbox violations | задача failed; версия плагина quarantined | alert; rollback версии; ручной разбор | авто-изоляция |
-| Ошибка обновления | health-gates, canary | деградация сервиса | rollback образов/миграций/плагина (UPDATE_MANAGEMENT.md) | полуавто |
+| Ошибка обновления | health-gates, canary | деградация сервиса | обычный rollback образов/миграций/плагина (UPDATE_MANAGEMENT §6); **для migration 0004/0005 — только §6.1/§4.1: fence остаётся, старая версия с write privileges не запускается** | полуавто |
 | Потеря metadata/ (превью) | 404 превью, sweep | только UI-производные | регенерация фоновыми задачами | авто |
 | ClamAV недоступен/ошибка (required) | clamd health fail, scan error | новые загрузки 503; файлы quarantined; конвертация запрещена (fail-closed) | retry scan; rescan после восстановления clamd; alert critical | авто-детект + авто-retry |
 | Offsite-бэкап недоступен/ошибка | restic check/backup fail, lag > 36 ч | временное отсутствие удалённой копии; локальные наборы целы | alert critical; retry с backoff; quarterly offsite drill | авто-детект + retry |
 | Перезапуск Resource Manager / Budget Manager | restart, persisted samples/settings | временная потеря динамики бюджета | консервативный старт из settings/samples, затем адаптация; dispatch gating и protective caps сохранены | авто |
 
+### 1.1. Ошибка после migration 0004/0005 (D-048/D-049-O3)
+
+Общий rollback `UPDATE_MANAGEMENT §6` для 0004/0005 не применяется. После commit ошибка rollout/readiness/частичный rollout: maintenance + ingress + принудительный DB ACL fence (`app_rw` без DML, `REVOKE INSERT/UPDATE/DELETE/TRUNCATE`, column DML, sequence write; `default_transaction_read_only` не fence) остаются активными; неполный новый rollout останавливается; старая версия не запускается с write privileges/обслуживанием; ошибка исправляется roll-forward новой версии с прохождением read-only readiness, проверкой `scan_history_verified=true=0`/count/ACL и точным восстановлением ACL (только после полного успеха). `alembic downgrade`/restore backup/rollback образов допустим только под сохранённым fence и как подготовка к повторному deployment новой версии/повторному backfill; он не снимает fail-closed ограничения и не выставляет legacy `scan_history_verified=true`. Детали — `UPDATE_MANAGEMENT §6.1`, architecture §19.3/§21.6, DATABASE §4. Ошибка до commit migration → транзакционный rollback, fence остаётся, старая версия с write privileges не запускается.
+
 ## 2. Lease sweep и worker_lost
 
 Каждые 30 с (maintenance):
 
-1. `SELECT jobs WHERE status IN ('processing','validating') AND lease_expires_at < now()`.
-2. Для каждой: транзакция с блокировкой строки `jobs FOR UPDATE` (J; ordered job_id) — перечитать `status`, `lease_expires_at`, `lease_token` под lock; если lease всё ещё истёк: attempts < max → `retrying` (error.code=`worker_lost`, next_retry_at=backoff) + outbox; иначе → `failed`. Запись `job_attempts` закрывается (status, worker_lost). Recovery не меняет строку, пока её держит Gate 2/Gate 3; ждёт освобождения J (только короткая tx open/hardlink или promote), затем перечитывает актуальные поля. Если lease сменился/продлён до получения lock — recovery не трогает строку.
-3. `cancel_requested` с истёкшим lease → `cancelled`.
+1. `SELECT jobs WHERE status IN ('processing','validating') AND lease_expires_at < clock_timestamp()`; затем в транзакции `SELECT ... FROM jobs WHERE id=:job_id FOR UPDATE` (J; ordered job_id).
+2. Для каждой: после J взять `A`: `SELECT ... FROM job_attempts WHERE job_id=:job_id AND attempt_no=jobs.attempts AND finished_at IS NULL FOR UPDATE` (текущая попытка; token — `job_attempts.lease_token`, колонки `jobs.lease_token` нет). Под J/A перечитать `jobs.status`, `jobs.lease_expires_at`, `a.lease_token`, `a.finished_at`; если lease всё ещё истёк и текущая A открыта: закрыть A (`finished_at=clock_timestamp(), status='failed', error={"code":"worker_lost"}`), attempts<max → `jobs.status='retrying'` (error.code=`worker_lost`, next_retry_at=backoff, очистить lease_owner/lease_expires_at) + outbox; иначе → `jobs.status='failed'` (закрыть A, очистить lease-поля); при отсутствии/закрытии A при активном status — anomaly fail-closed/alert, не менять новую попытку. Recovery не меняет строку, пока её держит Gate 2/Gate 3; ждёт освобождения J/A (только короткая tx open/hardlink или promote), затем перечитывает актуальные поля. Если lease продлён/attempt сменён до получения lock — recovery не трогает строку.
+3. `cancel_requested` с истёкшим lease → `jobs.status='cancelled'`, закрыть текущую A (finished_at/status), очистить lease-поля; новый attempt/token не создаётся.
 4. Осиротевшие workdir этих задач — очистка (задача будет перезапущена с чистого каталога).
 5. > 3 lease expirations за 5 мин → alert critical (нестабильность Worker/хоста).
 
-Heartbeat Worker: каждые 15 с продлевает lease на 60 с отдельным потоком; продление выполняется условным `UPDATE ... WHERE id=:job_id AND lease_token=:token AND status IN ('validating','processing') AND lease_expires_at > clock_timestamp()` (строка `jobs FOR UPDATE`/row lock); **истёкший lease не продлевается/не оживляется**. Если heartbeat не может продлить (0 строк/БД недоступна) — Worker считает lease потерянным, приостанавливает запуск новых шагов, очищает собственный workdir и завершает текущий subprocess безопасно (не пишет результат/события/attempts и не открывает новые входы без валидного lease). Stale Worker не меняет `jobs.status/error/attempts` и `job_attempts` нового attempt — его отказ no-op (Gate 2/3 Case B).
+Heartbeat Worker: каждые 15 с продлевает lease на 60 с отдельным потоком. В короткой tx: `SELECT ... FROM jobs WHERE id=:job_id FOR UPDATE` (J) → `SELECT ... FROM job_attempts WHERE job_id=:job_id AND attempt_no=jobs.attempts AND finished_at IS NULL FOR UPDATE` (A текущей попытки) → проверить `a.lease_token=:token`, `a.worker_id=:worker_id`, `jobs.status IN ('validating','processing')`, `jobs.lease_owner=:worker_id`, `jobs.lease_expires_at > clock_timestamp()`; затем условный UPDATE только lease-полей `jobs`:
+```sql
+UPDATE jobs j
+SET lease_expires_at = clock_timestamp() + interval '60 seconds',
+    heartbeat_at = clock_timestamp(), updated_at = clock_timestamp()
+WHERE j.id = :job_id
+  AND j.status IN ('validating','processing')
+  AND j.lease_owner = :worker_id
+  AND j.lease_expires_at > clock_timestamp()
+  AND EXISTS (SELECT 1 FROM job_attempts a
+              WHERE a.job_id = j.id AND a.attempt_no = j.attempts
+                AND a.lease_token = :token AND a.worker_id = :worker_id
+                AND a.finished_at IS NULL);
+```
+`jobs.lease_token` не существует и не используется. **Истёкший lease/нет A/чужой token не продлевается/не оживляется.** Если heartbeat не может продлить (0 строк/БД недоступна) — Worker считает lease потерянным, приостанавливает запуск новых шагов, очищает собственный workdir и завершает текущий subprocess безопасно (не пишет результат/события/attempts и не открывает новые входы без валидного lease). Stale Worker не меняет `jobs.status/error/attempts` и `job_attempts` (ни новую, ни старую попытку) — его отказ no-op (Gate 2/3 Case B); старый Worker не может изменить A нового attempt (все UPDATE A адресуются locked current A по `id/attempt_no/lease_token`).
 
 ## 3. Startup reconciliation
 
@@ -50,7 +68,7 @@ Heartbeat Worker: каждые 15 с продлевает lease на 60 с от�
 4. Dispatch sweep: queued-задачи без прогресса > 5 мин → повторная диспетчеризация.
 
 При старте `worker`:
-1. Регистрация worker_id; проверка своих «зависших» lease (предыдущий incarnation) — sweep заберёт. Перед захватом нового lease/чтением проверять Gate 1/2/3 (`processing_allowed`, J lock/lease/`clock_timestamp`).
+1. Регистрация worker_id; проверка своих «зависших» lease (предыдущий incarnation) — sweep заберёт. Перед захватом нового lease/чтением проверять Gate 1/2/3 (`processing_allowed`, `J FOR UPDATE` → `A FOR UPDATE` текущей попытки `job_attempts(attempt_no=jobs.attempts, finished_at IS NULL)` → `a.lease_token`/lease/`clock_timestamp`, затем F/X/H/O); `jobs.lease_token` не существует.
 2. Проверка sandbox-окружения (cgroup delegation mode, лимиты, workdir).
 3. Готовность к приёму (prefetch 1). **В период stop-the-world migration 0004/0005 (§19.3) Worker стартует maintenance/readiness-only: не захватывает lease, не consume, не пишет; только readiness.**
 

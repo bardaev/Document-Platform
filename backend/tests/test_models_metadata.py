@@ -14,6 +14,7 @@ EXPECTED_TABLES = {
     "folders",
     "objects",
     "files",
+    "trash_batches",
     "upload_sessions",
     "jobs",
     "job_inputs",
@@ -117,6 +118,9 @@ def test_foreign_key_delete_rules() -> None:
         return fks[0]
 
     assert fk("files", "owner_id").ondelete == "RESTRICT"
+    assert fk("files", "trash_batch_id").ondelete == "RESTRICT"
+    assert fk("trash_batches", "owner_id").ondelete == "RESTRICT"
+    assert fk("trash_batches", "actor_id").ondelete == "RESTRICT"
     assert fk("jobs", "owner_id").ondelete == "RESTRICT"
     assert fk("job_inputs", "job_id").ondelete == "CASCADE"
     assert fk("job_inputs", "file_id").ondelete == "RESTRICT"
@@ -152,6 +156,7 @@ def test_partial_and_unique_indexes() -> None:
     for name in (
         "ix_files_folder",
         "ix_files_trashed",
+        "ix_files_trash_batch",
         "ix_jobs_lease",
         "ix_jobs_retry",
         "ix_jobs_dispatch",
@@ -202,6 +207,9 @@ def test_check_constraints_present() -> None:
     assert "ck_jobs_priority_range" in checks
     assert "ck_jobs_progress_range" in checks
     assert "ck_files_name_length" in checks
+    assert "ck_files_trashed_requires_batch" in checks
+    assert "ck_files_trash_batch_status" in checks
+    assert "ck_trash_batches_root_type" in checks
     assert "ck_folders_name_length" in checks
 
 

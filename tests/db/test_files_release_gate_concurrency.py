@@ -245,9 +245,15 @@ def test_rescan_conflict_if_status_changed_while_waiting_for_file_lock(
     blocker = connect("app_rw", autocommit=False)
     try:
         if target_status == "trashed":
-            blocker.execute(
-                "UPDATE files SET status = 'trashed', trashed_at = now() WHERE id = %s",
+            batch_id = blocker.execute(
+                "INSERT INTO trash_batches (owner_id, root_type, root_id, created_at) "
+                "SELECT owner_id, 'file', id, now() FROM files WHERE id = %s RETURNING id",
                 (q.file_id,),
+            ).fetchone()[0]
+            blocker.execute(
+                "UPDATE files SET status = 'trashed', trashed_at = now(), "
+                "trash_batch_id = %s WHERE id = %s",
+                (str(batch_id), q.file_id),
             )
         else:
             blocker.execute(

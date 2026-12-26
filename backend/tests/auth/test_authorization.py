@@ -161,6 +161,10 @@ def test_every_api_route_is_explicitly_classified() -> None:
         ("/api/v1/users/{user_id}/unlock", "POST"),
         ("/api/v1/files", "GET"),
         ("/api/v1/files/{file_id}", "GET"),
+        ("/api/v1/files/{file_id}", "PATCH"),
+        ("/api/v1/files/{file_id}", "DELETE"),
+        ("/api/v1/files/{file_id}/trash", "POST"),
+        ("/api/v1/files/{file_id}/restore", "POST"),
         ("/api/v1/files/{file_id}/download", "GET"),
     }
     actual: set[tuple[str, str]] = set()

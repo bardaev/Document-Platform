@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, StrictStr, model_validator
 
 
 class FileMetadata(BaseModel):
@@ -25,3 +25,18 @@ class FileMetadata(BaseModel):
 class FileListResponse(BaseModel):
     items: list[FileMetadata]
     next_cursor: str | None = None
+
+
+class FileUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: StrictStr | None = None
+    folder_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
+    def require_change(self) -> FileUpdateRequest:
+        if not (self.model_fields_set & {"name", "folder_id"}):
+            raise ValueError("At least one of name or folder_id is required")
+        if "name" in self.model_fields_set and self.name is None:
+            raise ValueError("name cannot be null")
+        return self

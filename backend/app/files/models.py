@@ -70,6 +70,29 @@ class Folder(Base):
     trashed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class TrashBatch(Base):
+    __tablename__ = "trash_batches"
+    __table_args__ = (
+        CheckConstraint("root_type IN ('file', 'folder')", name="root_type"),
+        Index("ix_trash_batches_owner_created", "owner_id", text("created_at DESC")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    root_type: Mapped[str] = mapped_column(Text, nullable=False)
+    root_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+
 class File(Base):
     __tablename__ = "files"
     __table_args__ = (
@@ -89,6 +112,19 @@ class File(Base):
             postgresql_where=text("status = 'ready'"),
             postgresql_nulls_not_distinct=True,
         ),
+        CheckConstraint(
+            "status <> 'trashed' OR trash_batch_id IS NOT NULL",
+            name="trashed_requires_batch",
+        ),
+        CheckConstraint(
+            "trash_batch_id IS NULL OR status IN ('trashed', 'deleted')",
+            name="trash_batch_status",
+        ),
+        Index(
+            "ix_files_trash_batch",
+            "trash_batch_id",
+            postgresql_where=text("trash_batch_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -99,6 +135,9 @@ class File(Base):
     )
     folder_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("folders.id", ondelete="RESTRICT")
+    )
+    trash_batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("trash_batches.id", ondelete="RESTRICT")
     )
     object_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("objects.id", ondelete="RESTRICT")

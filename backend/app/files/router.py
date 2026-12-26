@@ -11,25 +11,30 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import ValidationError
 from redis import Redis as SyncRedis
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.background import BackgroundTask
 
 from app.audit import recorder
-from app.auth.authorization import FilesReadPrincipal
+from app.auth.authorization import FilesReadPrincipal, FilesWritePrincipal
 from app.auth.router import client_meta
 from app.core.errors import _envelope
 from app.core.secrets import SecretError, read_secret_file
 from app.core.settings_repo import get_setting
 from app.files.limiter import DownloadLimiter, DownloadLimitExceeded, Lease
-from app.files.schemas import FileListResponse, FileMetadata
+from app.files.schemas import FileListResponse, FileMetadata, FileUpdateRequest
 from app.files.service import (
     DownloadResolution,
     FilesError,
     get_file_metadata,
     list_files,
+    patch_owned_file,
     prepare_download,
+    purge_owned_file,
+    restore_owned_file,
+    trash_owned_file,
 )
 from app.storage.service import StorageManager
 
@@ -43,6 +48,22 @@ def _error_response(exc: FilesError) -> JSONResponse:
     for key, value in exc.headers.items():
         response.headers[key] = value
     return response
+
+
+def _body_error(exc: ValidationError | ValueError | TypeError) -> JSONResponse:
+    field = "body"
+    if isinstance(exc, ValidationError):
+        errors = exc.errors()
+        if errors:
+            loc = errors[0].get("loc") or ()
+            if loc and isinstance(loc[-1], str):
+                field = loc[-1]
+    return _envelope(
+        400,
+        "validation_error",
+        "Request validation failed",
+        {"field": field},
+    )
 
 
 def _factory(state: Any) -> sessionmaker[Session] | None:
@@ -304,5 +325,158 @@ def build_files_router() -> APIRouter:
         except FilesError as exc:
             return _error_response(exc)
         return JSONResponse(content=result.model_dump(mode="json"))
+
+    @router.patch("/api/v1/files/{file_id}", response_model=FileMetadata, tags=["files"])
+    async def file_patch(
+        request: Request,
+        file_id: str,
+        principal: FilesWritePrincipal,
+    ) -> Response:
+        factory = _factory(request.app.state)
+        if factory is None:
+            return _envelope(503, "service_unavailable", "Database is unavailable")
+        try:
+            payload = FileUpdateRequest.model_validate_json(await request.body())
+        except (ValidationError, ValueError, TypeError) as exc:
+            return _body_error(exc)
+        meta = client_meta(request)
+
+        def work() -> FileMetadata:
+            with factory() as session:
+                result = patch_owned_file(
+                    session,
+                    principal,
+                    file_id,
+                    payload,
+                    request_id=meta.request_id,
+                    ip=meta.ip,
+                    user_agent=meta.user_agent,
+                )
+                session.commit()
+                return result
+
+        try:
+            result = await run_in_threadpool(work)
+        except FilesError as exc:
+            return _error_response(exc)
+        except SQLAlchemyError:
+            logger.exception("file patch failed")
+            return _envelope(503, "service_unavailable", "File operation failed")
+        return JSONResponse(content=result.model_dump(mode="json"))
+
+    @router.post(
+        "/api/v1/files/{file_id}/trash",
+        response_model=FileMetadata,
+        tags=["files"],
+    )
+    async def file_trash(
+        request: Request,
+        file_id: str,
+        principal: FilesWritePrincipal,
+    ) -> Response:
+        factory = _factory(request.app.state)
+        if factory is None:
+            return _envelope(503, "service_unavailable", "Database is unavailable")
+        meta = client_meta(request)
+
+        def work() -> FileMetadata:
+            with factory() as session:
+                result = trash_owned_file(
+                    session,
+                    principal,
+                    file_id,
+                    request_id=meta.request_id,
+                    ip=meta.ip,
+                    user_agent=meta.user_agent,
+                )
+                session.commit()
+                return result
+
+        try:
+            result = await run_in_threadpool(work)
+        except FilesError as exc:
+            return _error_response(exc)
+        except SQLAlchemyError:
+            logger.exception("file trash failed")
+            return _envelope(503, "service_unavailable", "File operation failed")
+        return JSONResponse(content=result.model_dump(mode="json"))
+
+    @router.post(
+        "/api/v1/files/{file_id}/restore",
+        response_model=FileMetadata,
+        tags=["files"],
+    )
+    async def file_restore(
+        request: Request,
+        file_id: str,
+        principal: FilesWritePrincipal,
+    ) -> Response:
+        factory = _factory(request.app.state)
+        if factory is None:
+            return _envelope(503, "service_unavailable", "Database is unavailable")
+        storage = _storage(request.app.state)
+        if storage is None:
+            return _envelope(503, "service_unavailable", "Storage is unavailable")
+        meta = client_meta(request)
+
+        def work() -> FileMetadata:
+            with factory() as session:
+                result = restore_owned_file(
+                    session,
+                    principal,
+                    file_id,
+                    storage.store,
+                    request_id=meta.request_id,
+                    ip=meta.ip,
+                    user_agent=meta.user_agent,
+                )
+                session.commit()
+                return result
+
+        try:
+            result = await run_in_threadpool(work)
+        except FilesError as exc:
+            return _error_response(exc)
+        except SQLAlchemyError:
+            logger.exception("file restore failed")
+            return _envelope(503, "service_unavailable", "File operation failed")
+        return JSONResponse(content=result.model_dump(mode="json"))
+
+    @router.delete(
+        "/api/v1/files/{file_id}",
+        status_code=204,
+        response_model=None,
+        tags=["files"],
+    )
+    async def file_delete(
+        request: Request,
+        file_id: str,
+        principal: FilesWritePrincipal,
+    ) -> Response:
+        factory = _factory(request.app.state)
+        if factory is None:
+            return _envelope(503, "service_unavailable", "Database is unavailable")
+        meta = client_meta(request)
+
+        def work() -> None:
+            with factory() as session:
+                purge_owned_file(
+                    session,
+                    principal,
+                    file_id,
+                    request_id=meta.request_id,
+                    ip=meta.ip,
+                    user_agent=meta.user_agent,
+                )
+                session.commit()
+
+        try:
+            await run_in_threadpool(work)
+        except FilesError as exc:
+            return _error_response(exc)
+        except SQLAlchemyError:
+            logger.exception("file delete failed")
+            return _envelope(503, "service_unavailable", "File operation failed")
+        return Response(status_code=204)
 
     return router

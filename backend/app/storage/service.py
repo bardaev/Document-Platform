@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -156,6 +156,7 @@ class StorageManager:
 
         quarantine_path = self.store.quarantine_path(sha)
         self._link_into_quarantine(source, quarantine_path)
+        locking.lock_folder_tree(session, owner_id)
 
         file = File(
             owner_id=owner_id,
@@ -172,50 +173,65 @@ class StorageManager:
         )
         session.add(file)
         session.flush()
+        file_id = file.id
         if upload_session_id is not None:
             us = session.get(UploadSession, upload_session_id)
             if us is not None:
                 us.status = "finished"
-                us.file_id = file.id
+                us.file_id = file_id
                 us.sha256 = sha
                 us.finished_at = datetime.now(UTC)
         outbox.emit(
             session,
             type="file.scan",
             aggregate_type="file",
-            aggregate_id=file.id,
+            aggregate_id=file_id,
             user_id=owner_id,
             payload={"sha256": sha, "size": size},
         )
         session.commit()
 
-        # Scan our own source (stable until commit): a concurrent promote of the
-        # same SHA may already have consumed the shared quarantine entry.
+        # Scan outside any DB transaction/locks (phase split). The source is
+        # stable until complete_promote/attach commits; concurrent promote of
+        # the same SHA may consume the shared quarantine entry.
         report = self._scan(source, declared_ext, session)
-        file.scan_report = report.model_dump()
-        file.mime_type = report.mime or "application/octet-stream"
-
         if not report.ready_allowed:
-            return self._finalize_blocked(session, file, report)
+            return self._finalize_blocked(session, file_id, report)
 
-        deduplicated = self.store.exists(sha)
-        # Seal from THIS promote's own source (stable until our post-commit
-        # unlink). The quarantine entry is shared per-SHA: a concurrent
-        # promote of the same content unlinks it after its own commit, so
-        # reading it here raced into FileNotFoundError under parallel uploads.
-        self.store.seal_from(source, sha, size)
-        obj = self._attach_object(session, file, sha, size, report, source=source)
+        file = self._lock_file_for_finalize(session, file_id)
+        obj, deduplicated = self._attach_object_locked(
+            session, file, sha, size, report, source=source
+        )
+        scan_status = file.scan_status
         session.commit()
         source.unlink(missing_ok=True)
         quarantine_path.unlink(missing_ok=True)
         return PromoteResult(
-            file_id=file.id,
+            file_id=file_id,
             object_id=obj.id,
             sha256=sha,
             size=size,
-            scan_status=file.scan_status,
+            scan_status=scan_status,
             deduplicated=deduplicated,
         )
+
+    def _lock_file_for_finalize(self, session: Session, file_id: uuid.UUID) -> File:
+        """Acquire F (folder-tree advisory) → File FOR UPDATE and refresh markers."""
+        owner_id = session.execute(
+            select(File.owner_id).where(File.id == file_id)
+        ).scalar_one_or_none()
+        if owner_id is None:
+            raise ObjectNotFound(f"file row missing: {file_id}")
+        locking.lock_folder_tree(session, owner_id)
+        file = session.execute(
+            select(File)
+            .where(File.id == file_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if file is None:
+            raise ObjectNotFound(f"file row missing: {file_id}")
+        return file
 
     @staticmethod
     def _ensure_release_allowed(file: File) -> None:
@@ -225,9 +241,7 @@ class StorageManager:
 
     def complete_promote(self, session: Session, file_id: uuid.UUID) -> PromoteResult:
         """Recovery: finish a quarantined file whose scan passed but commit/seal crashed."""
-        file = session.get(File, file_id)
-        if file is None:
-            raise ObjectNotFound(f"file row missing: {file_id}")
+        file = self._lock_file_for_finalize(session, file_id)
         self._ensure_release_allowed(file)
         if file.status == "ready" and file.object_id is not None:
             obj = session.get(Object, file.object_id)
@@ -243,17 +257,11 @@ class StorageManager:
         report = ScanReport.model_validate(file.scan_report or {})
         if not report.ready_allowed:
             raise ScanFailed("scan report does not allow ready")
-        quarantine_path = self.store.quarantine_path(file.sha256)
-        if self.store.exists(file.sha256):
-            # Dedup target must be proven intact, not merely present.
-            self.store.verify(file.sha256, file.size)
-        else:
-            if not quarantine_path.is_file():
-                raise StorageError("no source available to re-seal object")
-            # seal_from re-hashes the quarantine source: content altered after
-            # the scan report was saved is rejected, never promoted to ready.
-            self.store.seal_from(quarantine_path, file.sha256, file.size)
-        obj = self._attach_object(session, file, file.sha256, file.size, report)
+        sha = file.sha256
+        size = file.size
+        quarantine_path = self.store.quarantine_path(sha)
+        obj, _deduplicated = self._attach_object_locked(session, file, sha, size, report)
+        scan_status = file.scan_status
         session.commit()
         quarantine_path.unlink(missing_ok=True)
         return PromoteResult(
@@ -261,22 +269,28 @@ class StorageManager:
             object_id=obj.id,
             sha256=obj.sha256,
             size=obj.size,
-            scan_status=file.scan_status,
+            scan_status=scan_status,
         )
 
     def _record_scan_report(self, session: Session, file: File, report: ScanReport) -> None:
-        """Persist scan fields; infected verdict sets the permanent marker monotonically."""
+        """Persist scan fields under the held File lock; infected marker is monotonic."""
         file.scan_report = report.model_dump()
         file.scan_status = report.scan_status
         if report.scan_status == "infected":
-            session.execute(
-                update(File)
-                .where(File.id == file.id)
-                .values(infected_at=func.coalesce(File.infected_at, func.now()))
-            )
+            file.infected_at = session.execute(
+                select(func.coalesce(File.infected_at, func.now())).where(File.id == file.id)
+            ).scalar_one()
 
-    def _finalize_blocked(self, session: Session, file: File, report: ScanReport) -> PromoteResult:
-        """Persist a non-ready scan verdict (quarantined / scan_failed + audit)."""
+    def _finalize_blocked(
+        self, session: Session, file_id: uuid.UUID, report: ScanReport
+    ) -> PromoteResult:
+        """Persist a non-ready scan verdict under F → File FOR UPDATE."""
+        file = self._lock_file_for_finalize(session, file_id)
+        return self._finalize_blocked_locked(session, file, report)
+
+    def _finalize_blocked_locked(
+        self, session: Session, file: File, report: ScanReport
+    ) -> PromoteResult:
         if report.mime:
             file.mime_type = report.mime
         self._record_scan_report(session, file, report)
@@ -298,13 +312,16 @@ class StorageManager:
                 target_id=file.id,
                 payload={"flags": report.flags},
             )
+        sha = file.sha256
+        size = file.size
+        scan_status = report.scan_status
         session.commit()
         return PromoteResult(
             file_id=file.id,
             object_id=uuid.UUID(int=0),
-            sha256=file.sha256,
-            size=file.size,
-            scan_status=file.scan_status,
+            sha256=sha,
+            size=size,
+            scan_status=scan_status,
             quarantined=True,
         )
 
@@ -318,28 +335,19 @@ class StorageManager:
         re-scan the quarantine copy (when no report was saved) and finalize —
         blocked verdict -> quarantined outcome, ready verdict -> complete_promote
         (which re-verifies the content and never double-increments ref_count).
+        All verdict persistence and attach happen under F → File FOR UPDATE.
         """
         file = session.get(File, file_id)
         if file is None:
             raise ObjectNotFound(f"file row missing: {file_id}")
-        self._ensure_release_allowed(file)
         if file.status == "ready" and file.object_id is not None:
-            obj = session.get(Object, file.object_id)
-            if obj is not None:
-                return PromoteResult(
-                    file_id=file.id,
-                    object_id=obj.id,
-                    sha256=obj.sha256,
-                    size=obj.size,
-                    scan_status=file.scan_status,
-                    deduplicated=True,
-                )
+            return self.complete_promote(session, file_id)
         if file.scan_report is None or file.scan_status == "pending":
             report = self.rescan(session, file_id)
         else:
             report = ScanReport.model_validate(file.scan_report)
         if not report.ready_allowed:
-            return self._finalize_blocked(session, file, report)
+            return self._finalize_blocked(session, file_id, report)
         return self.complete_promote(session, file_id)
 
     def rescan(self, session: Session, file_id: uuid.UUID) -> ScanReport:
@@ -347,10 +355,13 @@ class StorageManager:
         file = session.get(File, file_id)
         if file is None:
             raise ObjectNotFound(f"file row missing: {file_id}")
-        quarantine_path = self.store.quarantine_path(file.sha256)
+        sha = file.sha256
+        declared_ext = file.declared_ext
+        quarantine_path = self.store.quarantine_path(sha)
         if not quarantine_path.is_file():
             raise ObjectNotFound("quarantine file missing")
-        report = self._scan(quarantine_path, file.declared_ext, session)
+        report = self._scan(quarantine_path, declared_ext, session)
+        file = self._lock_file_for_finalize(session, file_id)
         self._record_scan_report(session, file, report)
         session.commit()
         return report
@@ -365,14 +376,33 @@ class StorageManager:
         *,
         source: Path | None = None,
     ) -> Object:
+        # Direct/internal callers get the same F → File lock and fresh markers;
+        # the check is repeated inside the locked helper below.
+        locked = self._lock_file_for_finalize(session, file.id)
+        obj, _deduplicated = self._attach_object_locked(
+            session, locked, sha, size, report, source=source
+        )
+        return obj
+
+    def _attach_object_locked(
+        self,
+        session: Session,
+        file: File,
+        sha: str,
+        size: int,
+        report: ScanReport,
+        *,
+        source: Path | None = None,
+    ) -> tuple[Object, bool]:
         from app.storage.paths import object_relpath
 
-        # Defense in depth: no caller may attach a release-blocked file.
+        # Defense in depth under the held File FOR UPDATE: no caller may attach
+        # a release-blocked file or a non-ready scan report.
         self._ensure_release_allowed(file)
+        if not report.ready_allowed:
+            raise ScanFailed("scan report does not allow ready")
 
-        # Per-SHA advisory lock FIRST (global order: advisory -> row -> flock,
-        # see app/storage/locking.py). Shared with GC and orphan cleanup; it
-        # also covers the case where no objects row exists yet.
+        # Per-SHA advisory lock (H) after File row lock (F → File → H → O → G).
         locking.lock_sha(session, sha)
         # Lock-or-insert upsert: DO UPDATE takes the row lock on an existing
         # row (a no-op write), serializing with GC's FOR UPDATE on the same
@@ -388,17 +418,19 @@ class StorageManager:
         obj = session.execute(
             select(Object).where(Object.sha256 == sha).with_for_update()
         ).scalar_one()
-        if not self.store.exists(sha):
-            quarantine_path = self.store.quarantine_path(sha)
-            # Own source first (stable for the live promote); recovery
-            # (complete_promote) has no source and uses the quarantine entry.
-            if source is not None and source.is_file():
-                fallback = source
-            elif quarantine_path.is_file():
-                fallback = quarantine_path
-            else:
-                raise StorageError("object file vanished under lock; no source to re-seal")
-            self.store.seal_from(fallback, sha, size)
+        quarantine_path = self.store.quarantine_path(sha)
+        object_existed = self.store.exists(sha)
+        # Verify/seal under H+O locks (G is brief local flock inside seal_from):
+        # source first for a live promote; existing/sealed object is verified;
+        # recovery uses the quarantine copy when no sealed object exists.
+        if source is not None and source.is_file():
+            self.store.seal_from(source, sha, size)
+        elif object_existed:
+            self.store.verify(sha, size)
+        elif quarantine_path.is_file():
+            self.store.seal_from(quarantine_path, sha, size)
+        else:
+            raise StorageError("object file vanished under lock; no source to re-seal")
         refs.incref(session, obj.id)
         file.object_id = obj.id
         file.status = "ready"
@@ -411,10 +443,13 @@ class StorageManager:
             user_id=file.owner_id,
             payload={"sha256": sha, "size": size, "object_id": str(obj.id)},
         )
-        return obj
+        return obj, object_existed
 
     def _scan(self, path: Path, declared_ext: str | None, session: Session) -> ScanReport:
         mode = str(get_setting(session, "security.clamav.mode", "required"))
+        # End the settings read transaction before the long scan; finalization
+        # re-acquires F → File FOR UPDATE in a fresh transaction afterwards.
+        session.rollback()
         return scan_file(
             path, declared_ext=declared_ext, clamav_mode=mode, scanner=self.clamav_scanner
         )
